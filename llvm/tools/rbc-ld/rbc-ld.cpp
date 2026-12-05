@@ -57,6 +57,7 @@ static constexpr uint32_t kAbiMagic      = 0x49424152u; // "RABI"
 static constexpr uint32_t kFlagHasRsrc   = 1u << 9;
 static constexpr uint32_t kPermDefault   = 0x0000000Fu;
 static constexpr uint32_t kPageSize      = 65536u;
+static constexpr uint32_t kMainStackPages = 32u; // 2 MB main thread stack for native .ran executables
 
 enum RbcOp : uint8_t {
   OP_Nop               = 0x00,
@@ -294,6 +295,7 @@ static uint64_t ComputeWyhash64(const uint8_t *p, size_t len) {
 
 struct RbcBuilder {
   bool isLdl = false;
+  uint32_t requiredPermissions = kPermDefault;
   uint32_t entryFunc = kNoEntryIndex;
   uint32_t startFuncIdx = kNoEntryIndex;
   uint32_t initialPages = 2;
@@ -404,7 +406,7 @@ struct RbcBuilder {
     hdr.versionMajor = kVersionMajor;
     hdr.versionMinor = kVersionMinor;
     hdr.flags = (isLdl ? 2u : 1u) | kFlagHasRsrc;
-    hdr.requiredPermissions = kPermDefault;
+    hdr.requiredPermissions = requiredPermissions;
     hdr.entryFunctionIndex = isLdl ? kNoEntryIndex : entryFunc;
     hdr.importCount = static_cast<uint32_t>(imports.size());
     hdr.functionCount = static_cast<uint32_t>(funcs.size());
@@ -2313,8 +2315,9 @@ struct ModuleEmitter {
       B.memBaseGlobalIdx = 1;
       B.globals.push_back(0); // __memory_base patched by RunnerBytecode::InitializeDataSegments
     } else {
-      B.dataSegOffset = kPageSize;
-      B.globals.push_back(static_cast<int64_t>(kPageSize)); // page 0 = 64 KB stack
+      const uint64_t mainStackBytes = static_cast<uint64_t>(kMainStackPages) * kPageSize;
+      B.dataSegOffset = mainStackBytes;
+      B.globals.push_back(static_cast<int64_t>(mainStackBytes)); // 2 MB stack before .data
     }
 
     // 2. Assign indices to defined functions & external imports
@@ -2340,6 +2343,8 @@ struct ModuleEmitter {
             symName = sec.substr(colon + 1);
           }
         }
+        if (modName == "Process")
+          B.requiredPermissions |= 0x20u; // Host::Permissions::SpawnChild
         uint16_t nParams = static_cast<uint16_t>(F.arg_size() + (F.isVarArg() ? 1 : 0));
         ImportIdx[&F] = B.AddImport(modName, symName, nParams);
       } else {
@@ -2407,7 +2412,7 @@ struct ModuleEmitter {
     if (B.isLdl) {
       B.initialPages = std::max<uint32_t>(1u, dataPages) + PicStackPages;
     } else {
-      B.initialPages = std::max<uint32_t>(2u, dataPages);
+      B.initialPages = std::max<uint32_t>(kMainStackPages + 1u, dataPages);
     }
 
     // 4. Lower every defined function body
