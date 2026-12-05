@@ -155,6 +155,8 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
     return "thumbeb";
   case ve:
     return "ve";
+  case rbc64:
+    return "rbc64";
   case wasm32:
     return "wasm32";
   case wasm64:
@@ -359,6 +361,8 @@ StringRef Triple::getArchTypePrefix(ArchType Kind) {
   case wasm32:
   case wasm64:
     return "wasm";
+  case rbc64:
+    return "rbc";
 
   case riscv32:
   case riscv64:
@@ -532,6 +536,8 @@ Triple::ArchType Triple::getArchTypeForLLVMName(StringRef Name) {
       .Case("renderscript32", renderscript32)
       .Case("renderscript64", renderscript64)
       .Case("ve", ve)
+      .Case("rbc64", rbc64)
+      .Case("rbc", rbc64)
       .Case("csky", csky)
       .Case("loongarch32", loongarch32)
       .Case("loongarch64", loongarch64)
@@ -683,6 +689,8 @@ Triple::ArchType Triple::parseArch(StringRef ArchName) {
           .Case("renderscript64", Triple::renderscript64)
           .Case("shave", Triple::shave)
           .Case("ve", Triple::ve)
+          .Case("rbc64", Triple::rbc64)
+          .Case("rbc", Triple::rbc64)
           .Case("wasm32", Triple::wasm32)
           .Case("wasm64", Triple::wasm64)
           .Case("csky", Triple::csky)
@@ -1025,6 +1033,7 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::tcele64:
   case Triple::thumbeb:
   case Triple::ve:
+  case Triple::rbc64:
   case Triple::xcore:
   case Triple::xtensa:
     return Triple::ELF;
@@ -1822,6 +1831,7 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
   case llvm::Triple::tcele64:
   case llvm::Triple::systemz:
   case llvm::Triple::ve:
+  case llvm::Triple::rbc64:
   case llvm::Triple::wasm64:
   case llvm::Triple::x86_64:
     return 64;
@@ -1871,6 +1881,7 @@ Triple Triple::get32BitArchVariant() const {
   case Triple::pisa:
   case Triple::systemz:
   case Triple::ve:
+  case Triple::rbc64:
     T.setArch(UnknownArch);
     break;
 
@@ -2021,6 +2032,7 @@ Triple Triple::get64BitArchVariant() const {
   case Triple::systemz:
   case Triple::tcele64:
   case Triple::ve:
+  case Triple::rbc64:
   case Triple::wasm64:
   case Triple::x86_64:
     // Already 64-bit.
@@ -2136,6 +2148,7 @@ Triple Triple::getBigEndianArchVariant() const {
   case Triple::x86_64:
   case Triple::xcore:
   case Triple::ve:
+  case Triple::rbc64:
   case Triple::csky:
   case Triple::xtensa:
 
@@ -2280,6 +2293,7 @@ bool Triple::isLittleEndian() const {
   case Triple::tcele64:
   case Triple::thumb:
   case Triple::ve:
+  case Triple::rbc64:
   case Triple::wasm32:
   case Triple::wasm64:
   case Triple::x86:

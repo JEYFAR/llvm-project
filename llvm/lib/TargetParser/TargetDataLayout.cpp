@@ -514,6 +514,8 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
   case Triple::loongarch32:
   case Triple::loongarch64:
     return computeLoongArchDataLayout(*this);
+  case Triple::rbc64:
+    return "e-m:e-p:64:64-i64:64-n32:64-S128";
   case Triple::m68k:
     return computeM68kDataLayout(*this);
   case Triple::mips:

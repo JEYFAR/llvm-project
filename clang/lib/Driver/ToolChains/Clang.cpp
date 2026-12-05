@@ -5578,9 +5578,12 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
         CmdArgs.push_back("-fdirectives-only");
     }
   } else if (isa<AssembleJobAction>(JA)) {
-    CmdArgs.push_back("-emit-obj");
-
-    CollectArgsForIntegratedAssembler(C, Args, CmdArgs, D);
+    if (Triple.isRBC()) {
+      CmdArgs.push_back("-emit-llvm-bc");
+    } else {
+      CmdArgs.push_back("-emit-obj");
+      CollectArgsForIntegratedAssembler(C, Args, CmdArgs, D);
+    }
 
     // Also ignore explicit -force_cpusubtype_ALL option.
     (void)Args.hasArg(options::OPT_force__cpusubtype__ALL);

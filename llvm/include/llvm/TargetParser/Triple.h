@@ -117,7 +117,8 @@ public:
     renderscript32, // 32-bit RenderScript
     renderscript64, // 64-bit RenderScript
     ve,             // NEC SX-Aurora Vector Engine
-    LastArchType = ve
+    rbc64,          // Runner SubOS Bytecode (64-bit, little endian)
+    LastArchType = rbc64
   };
   enum SubArchType {
     NoSubArch,
@@ -354,7 +355,8 @@ public:
     Firmware,
     QURT,
     H2,
-    LastOSType = H2
+    Runner, // Runner SubOS
+    LastOSType = Runner
   };
   enum EnvironmentType {
     UnknownEnvironment,
@@ -1120,6 +1122,12 @@ public:
   }
 
   bool isAVR() const { return getArch() == Triple::avr; }
+
+  /// Tests whether the target is Runner SubOS Bytecode (RBC).
+  bool isRBC() const { return getArch() == Triple::rbc64; }
+
+  /// Tests whether the OS is Runner SubOS.
+  bool isOSRunner() const { return getOS() == Triple::Runner; }
 
   /// Tests whether the target is 32-bit LoongArch.
   bool isLoongArch32() const { return getArch() == Triple::loongarch32; }
