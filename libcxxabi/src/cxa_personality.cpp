@@ -1126,6 +1126,13 @@ extern "C" _LIBCXXABI_FUNC_VIS _Unwind_Reason_Code __gxx_wasm_personality_v0(voi
   return __gxx_personality_imp(
       1, _UA_SEARCH_PHASE, exception_object->exception_class, exception_object, (struct _Unwind_Context*)context);
 }
+
+#if defined(__RUNNER_SUBOS__)
+// Compatibility alias for Clang <= 22 WebAssembly EH codegen (pre-LLVM #209282)
+extern "C" _LIBCXXABI_FUNC_VIS _Unwind_Reason_Code _Unwind_CallPersonality(void* exception_ptr) {
+  return __gxx_wasm_personality_v0(exception_ptr);
+}
+#endif
 #endif
 
 #else
