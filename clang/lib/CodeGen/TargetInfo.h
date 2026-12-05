@@ -645,6 +645,9 @@ enum class WebAssemblyABIKind {
 std::unique_ptr<TargetCodeGenInfo>
 createWebAssemblyTargetCodeGenInfo(CodeGenModule &CGM, WebAssemblyABIKind K);
 
+std::unique_ptr<TargetCodeGenInfo>
+createRBC64TargetCodeGenInfo(CodeGenModule &CGM);
+
 /// The AVX ABI level for X86 targets.
 enum class X86AVXABILevel {
   None,

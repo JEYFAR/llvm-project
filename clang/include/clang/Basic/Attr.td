@@ -494,6 +494,7 @@ def TargetX86_64 : TargetArch<["x86_64"]>;
 def TargetAnyX86 : TargetArch<["x86", "x86_64"]>;
 def TargetSPIRV : TargetArch<["spirv", "spirv32", "spirv64"]>;
 def TargetWebAssembly : TargetArch<["wasm32", "wasm64"]>;
+def TargetWebAssemblyOrRBC : TargetArch<["wasm32", "wasm64", "rbc64"]>;
 def TargetNVPTX : TargetArch<["nvptx", "nvptx64"]>;
 def TargetWindows : TargetSpec {
   let OSes = ["Win32"];
@@ -2621,7 +2622,7 @@ def BPFFastCall : InheritableAttr,
 }
 
 def WebAssemblyExportName : InheritableAttr,
-                            TargetSpecificAttr<TargetWebAssembly> {
+                            TargetSpecificAttr<TargetWebAssemblyOrRBC> {
   let Spellings = [Clang<"export_name">];
   let Args = [StringArgument<"ExportName">];
   let Documentation = [WebAssemblyExportNameDocs];
@@ -2629,7 +2630,7 @@ def WebAssemblyExportName : InheritableAttr,
 }
 
 def WebAssemblyImportModule : InheritableAttr,
-                              TargetSpecificAttr<TargetWebAssembly> {
+                              TargetSpecificAttr<TargetWebAssemblyOrRBC> {
   let Spellings = [Clang<"import_module">];
   let Args = [StringArgument<"ImportModule">];
   let Documentation = [WebAssemblyImportModuleDocs];
@@ -2637,7 +2638,7 @@ def WebAssemblyImportModule : InheritableAttr,
 }
 
 def WebAssemblyImportName : InheritableAttr,
-                            TargetSpecificAttr<TargetWebAssembly> {
+                            TargetSpecificAttr<TargetWebAssemblyOrRBC> {
   let Spellings = [Clang<"import_name">];
   let Args = [StringArgument<"ImportName">];
   let Documentation = [WebAssemblyImportNameDocs];

@@ -30,6 +30,7 @@ void rbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (Args.hasArg(options::OPT_shared))
     CmdArgs.push_back("--ldl");
 
+  Args.AddAllArgs(CmdArgs, options::OPT_L);
   AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
 
   CmdArgs.push_back("-o");

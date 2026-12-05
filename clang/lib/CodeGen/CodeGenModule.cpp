@@ -166,6 +166,9 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
     return createWebAssemblyTargetCodeGenInfo(CGM, Kind);
   }
 
+  case llvm::Triple::rbc64:
+    return createRBC64TargetCodeGenInfo(CGM);
+
   case llvm::Triple::arm:
   case llvm::Triple::armeb:
   case llvm::Triple::thumb:

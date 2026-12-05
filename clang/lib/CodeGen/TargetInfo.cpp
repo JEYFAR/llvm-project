@@ -319,9 +319,34 @@ public:
   DefaultTargetCodeGenInfo(CodeGen::CodeGenTypes &CGT)
       : TargetCodeGenInfo(std::make_unique<DefaultABIInfo>(CGT)) {}
 };
+
+class RBC64TargetCodeGenInfo : public DefaultTargetCodeGenInfo {
+public:
+  RBC64TargetCodeGenInfo(CodeGen::CodeGenTypes &CGT)
+      : DefaultTargetCodeGenInfo(CGT) {}
+
+  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
+                           CodeGenModule &M) const override {
+    DefaultTargetCodeGenInfo::setTargetAttributes(D, GV, M);
+    if (const auto *FD = dyn_cast_or_null<FunctionDecl>(D)) {
+      auto *Fn = cast<llvm::Function>(GV);
+      if (const auto *A = FD->getAttr<WebAssemblyImportModuleAttr>())
+        Fn->addFnAttr("rbc-import-module", A->getImportModule());
+      if (const auto *A = FD->getAttr<WebAssemblyImportNameAttr>())
+        Fn->addFnAttr("rbc-import-name", A->getImportName());
+      if (const auto *A = FD->getAttr<WebAssemblyExportNameAttr>())
+        Fn->addFnAttr("rbc-export-name", A->getExportName());
+    }
+  }
+};
 } // namespace
 
 std::unique_ptr<TargetCodeGenInfo>
 CodeGen::createDefaultTargetCodeGenInfo(CodeGenModule &CGM) {
   return std::make_unique<DefaultTargetCodeGenInfo>(CGM.getTypes());
+}
+
+std::unique_ptr<TargetCodeGenInfo>
+CodeGen::createRBC64TargetCodeGenInfo(CodeGenModule &CGM) {
+  return std::make_unique<RBC64TargetCodeGenInfo>(CGM.getTypes());
 }
