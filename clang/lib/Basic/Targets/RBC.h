@@ -59,7 +59,11 @@ public:
     Builder.defineMacro("__LP64__", "1");
     Builder.defineMacro("_LP64", "1");
     Builder.defineMacro("__LITTLE_ENDIAN__", "1");
+    if (Opts.CPlusPlus)
+      Builder.defineMacro("_GNU_SOURCE");
   }
+
+  bool hasBitIntType() const override { return true; }
 
   bool hasFeature(StringRef Feature) const override {
     return Feature == "rbc64" || Feature == "atomics";

@@ -19,9 +19,12 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Linker/Linker.h"
 #include "llvm/Object/Archive.h"
+#include "llvm/Transforms/Scalar/Scalarizer.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
@@ -177,6 +180,10 @@ enum RbcOp : uint8_t {
   OP_UDivI32           = 0xE7,
   OP_SRemI32           = 0xE8,
   OP_URemI32           = 0xE9,
+  OP_ExPushHandler     = 0xEA,
+  OP_ExPopHandler      = 0xEB,
+  OP_ExThrow           = 0xEC,
+  OP_ExCatch           = 0xED,
 };
 
 struct RbcInst {
@@ -292,10 +299,14 @@ struct RbcBuilder {
   uint32_t initialPages = 2;
   uint32_t spGlobalIdx = 0;
   uint32_t memBaseGlobalIdx = kNoEntryIndex;
+  uint32_t tlsBaseGlobalIdx = kNoEntryIndex;
+  uint32_t tlsTemplateSize = 0;
   std::vector<int64_t> globals;
   std::vector<uint32_t> indirectTable;
   std::vector<uint8_t> dataSegBytes;
   uint32_t dataSegOffset = kPageSize;
+  std::vector<uint8_t> tlsSegBytes;
+  uint32_t tlsSegOffset = 0;
   std::vector<RbcImportDesc> imports;
   std::vector<RbcFuncDesc> funcs;
   std::vector<RbcConstDesc> consts;
@@ -345,13 +356,14 @@ struct RbcBuilder {
   }
 
   std::vector<uint8_t> Serialize() const {
-    // Build __rbc.abi v2 blob
+    // Build __rbc.abi v2/v3 blob
     std::vector<uint8_t> abi;
-    uint32_t abiMagic = kAbiMagic, abiVer = 2, abiFlags = isLdl ? 1u : 0u;
+    const bool hasTls = (tlsBaseGlobalIdx != kNoEntryIndex || tlsTemplateSize != 0u);
+    uint32_t abiMagic = kAbiMagic, abiVer = hasTls ? 3u : 2u, abiFlags = isLdl ? 1u : 0u;
     uint32_t tblBaseG = kNoEntryIndex;
     uint32_t gCnt = static_cast<uint32_t>(globals.size());
     uint32_t tCnt = static_cast<uint32_t>(indirectTable.size());
-    uint32_t sCnt = dataSegBytes.empty() ? 0u : 1u;
+    uint32_t sCnt = (dataSegBytes.empty() ? 0u : 1u) + (tlsSegBytes.empty() ? 0u : 1u);
     Append(abi, &abiMagic, 4);
     Append(abi, &abiVer, 4);
     Append(abi, &abiFlags, 4);
@@ -360,16 +372,26 @@ struct RbcBuilder {
     Append(abi, &memBaseGlobalIdx, 4);
     Append(abi, &tblBaseG, 4);
     Append(abi, &spGlobalIdx, 4);
+    if (abiVer >= 3u) {
+      Append(abi, &tlsBaseGlobalIdx, 4);
+      Append(abi, &tlsTemplateSize, 4);
+    }
     Append(abi, &gCnt, 4);
     Append(abi, &tCnt, 4);
     Append(abi, &sCnt, 4);
     if (gCnt > 0) Append(abi, globals.data(), gCnt * sizeof(int64_t));
     if (tCnt > 0) Append(abi, indirectTable.data(), tCnt * sizeof(uint32_t));
-    if (sCnt > 0) {
+    if (!dataSegBytes.empty()) {
       uint32_t sLen = static_cast<uint32_t>(dataSegBytes.size());
       Append(abi, &dataSegOffset, 4);
       Append(abi, &sLen, 4);
       Append(abi, dataSegBytes.data(), sLen);
+    }
+    if (!tlsSegBytes.empty()) {
+      uint32_t tLen = static_cast<uint32_t>(tlsSegBytes.size());
+      Append(abi, &tlsSegOffset, 4);
+      Append(abi, &tLen, 4);
+      Append(abi, tlsSegBytes.data(), tLen);
     }
 
     static constexpr const char kAbiName[] = "__rbc.abi";
@@ -430,7 +452,34 @@ struct ModuleEmitter {
   DenseMap<const Function *, uint16_t> ImportIdx;
   DenseMap<const Function *, uint32_t> IndirectSlot;
   DenseMap<const GlobalVariable *, uint64_t> GlobalAddr;
+  DenseMap<const GlobalVariable *, uint64_t> TlsAddr;
+  DenseMap<const Constant *, int32_t> EhTypeIds;
+  int32_t NextEhTypeId = 1;
+  uint32_t EhMatchFuncIdx = kNoEntryIndex;
+  uint16_t EhMatchImportIdx = 0xFFFFu;
   std::vector<uint64_t> DataPtrRelocs; // offsets in dataSegBytes needing += __memory_base
+
+  int32_t GetEhTypeId(const Constant *C) {
+    C = UnwrapAliases(C);
+    if (!C || isa<ConstantPointerNull>(C)) C = nullptr;
+    else if (auto *CE = dyn_cast<ConstantExpr>(C)) {
+      if (CE->getOpcode() == Instruction::BitCast) C = UnwrapAliases(CE->getOperand(0));
+    }
+    auto it = EhTypeIds.find(C);
+    if (it != EhTypeIds.end()) return it->second;
+    int32_t id = NextEhTypeId++;
+    EhTypeIds[C] = id;
+    return id;
+  }
+
+  void EnsureEhMatchCallee() {
+    if (EhMatchFuncIdx != kNoEntryIndex || EhMatchImportIdx != 0xFFFFu) return;
+    if (Function *F = M.getFunction("__rbc_eh_match")) {
+      if (FuncIdx.count(F)) { EhMatchFuncIdx = FuncIdx[F]; return; }
+      if (ImportIdx.count(F)) { EhMatchImportIdx = ImportIdx[F]; return; }
+    }
+    EhMatchImportIdx = B.AddImport("libc++.ldl", "__rbc_eh_match", 2);
+  }
 
   ModuleEmitter(Module &Mod, RbcBuilder &Bld, StringRef DefMod, uint32_t PicStk)
       : M(Mod), DL(Mod.getDataLayout()), B(Bld), DefaultImportMod(DefMod),
@@ -468,15 +517,16 @@ struct ModuleEmitter {
   struct EvalResult {
     uint64_t val = 0;
     bool relocGlobal = false; // true if value is relative to __memory_base in PIC .ldl
+    bool relocTls = false;    // true if value is relative to __tls_base
   };
 
   EvalResult EvalConstExpr(const Constant *C) {
     C = UnwrapAliases(C);
     if (!C || isa<ConstantPointerNull>(C) || isa<UndefValue>(C) ||
         isa<ConstantAggregateZero>(C))
-      return {0, false};
+      return {0, false, false};
     if (auto *CI = dyn_cast<ConstantInt>(C))
-      return {CI->getZExtValue(), false};
+      return {CI->getZExtValue(), false, false};
     if (auto *CF = dyn_cast<ConstantFP>(C)) {
       uint64_t bits = 0;
       if (CF->getType()->isFloatTy()) {
@@ -488,17 +538,19 @@ struct ModuleEmitter {
         double d = CF->getValueAPF().convertToDouble();
         std::memcpy(&bits, &d, 8);
       }
-      return {bits, false};
+      return {bits, false, false};
     }
     if (auto *GV = dyn_cast<GlobalVariable>(C)) {
+      auto tit = TlsAddr.find(GV);
+      if (tit != TlsAddr.end()) return {tit->second, false, true};
       auto it = GlobalAddr.find(GV);
-      if (it == GlobalAddr.end()) return {0, false};
-      return {it->second, B.isLdl};
+      if (it == GlobalAddr.end()) return {0, false, false};
+      return {it->second, B.isLdl, false};
     }
     if (auto *Fn = dyn_cast<Function>(C)) {
       if (Fn->isDeclaration() && Fn->hasExternalWeakLinkage() && !ImportIdx.count(Fn))
-        return {0, false};
-      return {GetIndirectSlot(Fn), false};
+        return {0, false, false};
+      return {GetIndirectSlot(Fn), false, false};
     }
     if (auto *CE = dyn_cast<ConstantExpr>(C)) {
       switch (CE->getOpcode()) {
@@ -512,30 +564,31 @@ struct ModuleEmitter {
         EvalResult base = EvalConstExpr(CE->getOperand(0));
         APInt off(64, 0);
         if (cast<GEPOperator>(CE)->accumulateConstantOffset(DL, off))
-          return {base.val + off.getZExtValue(), base.relocGlobal};
+          return {base.val + off.getZExtValue(), base.relocGlobal, base.relocTls};
         return base;
       }
       case Instruction::Add: {
         EvalResult a = EvalConstExpr(CE->getOperand(0));
         EvalResult b = EvalConstExpr(CE->getOperand(1));
-        return {a.val + b.val, a.relocGlobal || b.relocGlobal};
+        return {a.val + b.val, a.relocGlobal || b.relocGlobal, a.relocTls || b.relocTls};
       }
       case Instruction::Sub: {
         EvalResult a = EvalConstExpr(CE->getOperand(0));
         EvalResult b = EvalConstExpr(CE->getOperand(1));
         bool rel = a.relocGlobal && !b.relocGlobal;
-        return {a.val - b.val, rel};
+        bool relT = a.relocTls && !b.relocTls;
+        return {a.val - b.val, rel, relT};
       }
       case Instruction::Mul: {
         EvalResult a = EvalConstExpr(CE->getOperand(0));
         EvalResult b = EvalConstExpr(CE->getOperand(1));
-        return {a.val * b.val, false};
+        return {a.val * b.val, false, false};
       }
       case Instruction::Trunc: {
         EvalResult a = EvalConstExpr(CE->getOperand(0));
         unsigned bw = CE->getType()->getIntegerBitWidth();
         uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
-        return {a.val & mask, false};
+        return {a.val & mask, false, false};
       }
       case Instruction::ZExt:
         return EvalConstExpr(CE->getOperand(0));
@@ -545,52 +598,53 @@ struct ModuleEmitter {
         uint64_t v = a.val;
         if (bw < 64 && (v & (1ULL << (bw - 1))))
           v |= ~((1ULL << bw) - 1ULL);
-        return {v, false};
+        return {v, false, false};
       }
       default:
-        return {0, false};
+        return {0, false, false};
       }
     }
-    return {0, false};
+    return {0, false, false};
   }
 
-  void WriteConstantBytes(const Constant *C, uint64_t offset) {
+  void WriteConstantBytesInto(const Constant *C, std::vector<uint8_t> &buf,
+                              uint64_t offset, bool recordRelocs) {
     C = UnwrapAliases(C);
     if (!C || isa<UndefValue>(C) || isa<ConstantAggregateZero>(C)) return;
     if (auto *CI = dyn_cast<ConstantInt>(C)) {
       uint64_t v = CI->getZExtValue();
       size_t sz = (CI->getBitWidth() + 7) / 8;
       if (sz > 8) sz = 8;
-      std::memcpy(B.dataSegBytes.data() + offset, &v, sz);
+      std::memcpy(buf.data() + offset, &v, sz);
     } else if (auto *CF = dyn_cast<ConstantFP>(C)) {
       if (CF->getType()->isFloatTy()) {
         float f = CF->getValueAPF().convertToFloat();
-        std::memcpy(B.dataSegBytes.data() + offset, &f, 4);
+        std::memcpy(buf.data() + offset, &f, 4);
       } else {
         double d = CF->getValueAPF().convertToDouble();
-        std::memcpy(B.dataSegBytes.data() + offset, &d, 8);
+        std::memcpy(buf.data() + offset, &d, 8);
       }
     } else if (auto *CDS = dyn_cast<ConstantDataSequential>(C)) {
       StringRef raw = CDS->getRawDataValues();
-      std::memcpy(B.dataSegBytes.data() + offset, raw.data(), raw.size());
+      std::memcpy(buf.data() + offset, raw.data(), raw.size());
     } else if (auto *CA = dyn_cast<ConstantArray>(C)) {
       uint64_t elemSz = DL.getTypeAllocSize(CA->getType()->getElementType());
       for (unsigned i = 0; i < CA->getNumOperands(); ++i)
-        WriteConstantBytes(CA->getOperand(i), offset + i * elemSz);
+        WriteConstantBytesInto(CA->getOperand(i), buf, offset + i * elemSz, recordRelocs);
     } else if (auto *CS = dyn_cast<ConstantStruct>(C)) {
       const StructLayout *SL = DL.getStructLayout(CS->getType());
       for (unsigned i = 0; i < CS->getNumOperands(); ++i)
-        WriteConstantBytes(CS->getOperand(i), offset + SL->getElementOffset(i));
+        WriteConstantBytesInto(CS->getOperand(i), buf, offset + SL->getElementOffset(i), recordRelocs);
     } else if (auto *CV = dyn_cast<ConstantVector>(C)) {
       uint64_t elemSz = DL.getTypeAllocSize(CV->getType()->getElementType());
       for (unsigned i = 0; i < CV->getNumOperands(); ++i)
-        WriteConstantBytes(CV->getOperand(i), offset + i * elemSz);
+        WriteConstantBytesInto(CV->getOperand(i), buf, offset + i * elemSz, recordRelocs);
     } else {
       EvalResult r = EvalConstExpr(C);
       size_t sz = DL.getTypeStoreSize(C->getType());
       if (sz > 8) sz = 8;
-      std::memcpy(B.dataSegBytes.data() + offset, &r.val, sz);
-      if (r.relocGlobal && sz == 8)
+      std::memcpy(buf.data() + offset, &r.val, sz);
+      if (recordRelocs && r.relocGlobal && sz == 8)
         DataPtrRelocs.push_back(offset);
     }
   }
@@ -640,7 +694,7 @@ struct ModuleEmitter {
     }
 
     const uint8_t paramCount = static_cast<uint8_t>(F.arg_size() + (F.isVarArg() ? 1 : 0));
-    const bool useSpill = (totalSlots > 236);
+    const bool useSpill = (totalSlots > 234);
     uint8_t nextReg = 0;
 
     auto allocSlot = [&]() -> VLoc {
@@ -679,7 +733,7 @@ struct ModuleEmitter {
 
     frameSize = (frameSize + 15) & ~15ULL;
 
-    // Reserve 6 scratch registers + optional frameReg (above params if spilling, above SSA regs if direct)
+    // Reserve 8 scratch registers + optional frameReg (above params if spilling, above SSA regs if direct)
     uint8_t baseScratch = useSpill ? std::max<uint8_t>(paramCount, 1) : nextReg;
     uint8_t sc0 = baseScratch + 0;
     uint8_t sc1 = baseScratch + 1;
@@ -687,14 +741,19 @@ struct ModuleEmitter {
     uint8_t sc3 = baseScratch + 3;
     uint8_t sc4 = baseScratch + 4;
     uint8_t sc5 = baseScratch + 5;
+    uint8_t sc6 = baseScratch + 6;
+    uint8_t sc7 = baseScratch + 7;
     bool hasDynamicAlloca = false;
+    bool hasLandingPad = false;
     for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
+      for (Instruction &I : BB) {
         if (auto *AI = dyn_cast<AllocaInst>(&I))
           if (!AI->isStaticAlloca()) hasDynamicAlloca = true;
-    const bool needFrame = (frameSize > 0) || hasDynamicAlloca;
-    uint8_t frameReg = needFrame ? (baseScratch + 6) : 0;
-    uint8_t totalRegs = needFrame ? (baseScratch + 7) : (baseScratch + 6);
+        if (isa<LandingPadInst>(&I)) hasLandingPad = true;
+      }
+    const bool needFrame = (frameSize > 0) || hasDynamicAlloca || hasLandingPad;
+    uint8_t frameReg = needFrame ? (baseScratch + 8) : 0;
+    uint8_t totalRegs = needFrame ? (baseScratch + 9) : (baseScratch + 8);
     if (totalRegs > 254) {
       errs() << "[rbc-ld] Error: register overflow in '" << F.getName() << "'\n";
       return false;
@@ -754,7 +813,13 @@ struct ModuleEmitter {
 
     auto materializeConst = [&](const Constant *C, uint8_t tmp) {
       EvalResult r = EvalConstExpr(C);
-      if (r.relocGlobal && B.memBaseGlobalIdx != kNoEntryIndex) {
+      if (r.relocTls && B.tlsBaseGlobalIdx != kNoEntryIndex) {
+        emit(RbcInst::RI16(OP_LoadGlobal, tmp, static_cast<uint16_t>(B.tlsBaseGlobalIdx)));
+        if (r.val != 0) {
+          emitLoadImm(sc5, static_cast<int64_t>(r.val));
+          emit(RbcInst::RRR(OP_AddI64, tmp, tmp, sc5));
+        }
+      } else if (r.relocGlobal && B.memBaseGlobalIdx != kNoEntryIndex) {
         emit(RbcInst::RI16(OP_LoadGlobal, tmp, static_cast<uint16_t>(B.memBaseGlobalIdx)));
         if (r.val != 0) {
           emitLoadImm(sc5, static_cast<int64_t>(r.val));
@@ -1413,8 +1478,48 @@ struct ModuleEmitter {
           uint8_t cmp = materialize(CAS->getCompareOperand(), sc1);
           uint8_t nv  = materialize(CAS->getNewValOperand(), sc2);
           uint64_t sz = DL.getTypeStoreSize(CAS->getNewValOperand()->getType());
+          if (sz < 4) {
+            // Sub-word (1B / 2B) atomic CAS over containing 4-byte aligned word
+            int64_t subMask = (sz == 1) ? 0xFFLL : 0xFFFFLL;
+            if (ptr != sc0) emit(RbcInst::RRR(OP_Mov, sc0, ptr));
+            if (cmp != sc1) emit(RbcInst::RRR(OP_Mov, sc1, cmp));
+            if (nv  != sc2) emit(RbcInst::RRR(OP_Mov, sc2, nv));
+            emitLoadImm(sc7, subMask);
+            emit(RbcInst::RRR(OP_And, sc1, sc1, sc7)); // cmpMasked
+            emit(RbcInst::RRR(OP_And, sc2, sc2, sc7)); // nvMasked
+            emitLoadImm(sc7, 3);
+            emit(RbcInst::RRR(OP_And, sc4, sc0, sc7));
+            emitLoadImm(sc7, 3);
+            emit(RbcInst::RRR(OP_Shl, sc4, sc4, sc7)); // sh = (ptr & 3) * 8
+            emitLoadImm(sc7, ~3LL);
+            emit(RbcInst::RRR(OP_And, sc0, sc0, sc7)); // alignedPtr
+            uint32_t loopPc = static_cast<uint32_t>(code.size());
+            emit(RbcInst::RRR(OP_MemLoad32U, sc3, sc0, 0)); // word
+            emit(RbcInst::RRR(OP_ShrU32, sc5, sc3, sc4));
+            emitLoadImm(sc7, subMask);
+            emit(RbcInst::RRR(OP_And, sc5, sc5, sc7)); // oldSub
+            emit(RbcInst::RRR(OP_ICmpEq, sc6, sc5, sc1));
+            uint32_t brFail = emit(RbcInst::RI16(OP_BrFalse, sc6, 0));
+            emit(RbcInst::RRR(OP_Shl32, sc7, sc7, sc4)); // shiftedMask
+            emit(RbcInst::RRR(OP_Not, sc7, sc7));
+            emit(RbcInst::RRR(OP_And, sc6, sc3, sc7));
+            emit(RbcInst::RRR(OP_Shl32, sc7, sc2, sc4));
+            emit(RbcInst::RRR(OP_Or, sc6, sc6, sc7)); // newWord
+            emit(RbcInst::RRR(OP_Mov, sc7, sc3));
+            emit(RbcInst::RRR(OP_AtomicCas32, sc7, sc0, sc6));
+            emit(RbcInst::RRR(OP_ICmpNe, sc6, sc7, sc3));
+            emit(RbcInst::RI16(OP_BrTrue, sc6, static_cast<uint16_t>(loopPc)));
+            emitLoadImm(sc6, 1);
+            uint32_t jmpDone = emit(RbcInst::RI16(OP_Jmp, 0, 0));
+            code[brFail] = RbcInst::RI16(OP_BrFalse, sc6, static_cast<uint16_t>(code.size()));
+            emitLoadImm(sc6, 0);
+            code[jmpDone] = RbcInst::RI16(OP_Jmp, 0, static_cast<uint16_t>(code.size()));
+            storeLoc(vloc[CAS], sc5);
+            if (vlocHi.count(CAS)) storeLoc(vlocHi[CAS], sc6);
+            continue;
+          }
           emit(RbcInst::RRR(OP_Mov, sc3, cmp));
-          if (sz <= 4) {
+          if (sz == 4) {
             emit(RbcInst::RRR(OP_AtomicCas32, sc3, ptr, nv));
             emit(RbcInst::RRR(OP_ZExt32To64, sc4, cmp));
             emit(RbcInst::RRR(OP_ICmpEq, sc4, sc3, sc4));
@@ -1437,8 +1542,50 @@ struct ModuleEmitter {
             commitDst(RMW, dst);
             continue;
           }
+          if (sz < 4) {
+            // Sub-word (1B / 2B) atomic RMW via 32-bit CAS loop
+            int64_t subMask = (sz == 1) ? 0xFFLL : 0xFFFFLL;
+            if (ptr != sc0) emit(RbcInst::RRR(OP_Mov, sc0, ptr));
+            if (val != sc1) emit(RbcInst::RRR(OP_Mov, sc1, val));
+            emitLoadImm(sc7, 3);
+            emit(RbcInst::RRR(OP_And, sc4, sc0, sc7));
+            emitLoadImm(sc7, 3);
+            emit(RbcInst::RRR(OP_Shl, sc4, sc4, sc7)); // sh
+            emitLoadImm(sc7, ~3LL);
+            emit(RbcInst::RRR(OP_And, sc0, sc0, sc7)); // alignedPtr
+            uint32_t loopPc = static_cast<uint32_t>(code.size());
+            emit(RbcInst::RRR(OP_MemLoad32U, sc3, sc0, 0)); // word
+            emit(RbcInst::RRR(OP_ShrU32, sc5, sc3, sc4));
+            emitLoadImm(sc7, subMask);
+            emit(RbcInst::RRR(OP_And, sc5, sc5, sc7)); // oldSub
+            switch (RMW->getOperation()) {
+            case AtomicRMWInst::Xchg: emit(RbcInst::RRR(OP_Mov, sc6, sc1)); break;
+            case AtomicRMWInst::Add:  emit(RbcInst::RRR(OP_AddI64, sc6, sc5, sc1)); break;
+            case AtomicRMWInst::Sub:  emit(RbcInst::RRR(OP_SubI64, sc6, sc5, sc1)); break;
+            case AtomicRMWInst::And:  emit(RbcInst::RRR(OP_And, sc6, sc5, sc1)); break;
+            case AtomicRMWInst::Or:   emit(RbcInst::RRR(OP_Or, sc6, sc5, sc1)); break;
+            case AtomicRMWInst::Xor:  emit(RbcInst::RRR(OP_Xor, sc6, sc5, sc1)); break;
+            case AtomicRMWInst::Nand: emit(RbcInst::RRR(OP_And, sc6, sc5, sc1)); emit(RbcInst::RRR(OP_Not, sc6, sc6)); break;
+            default:
+              errs() << "[rbc-ld] Unsupported sub-word atomicrmw in '" << F.getName() << "'\n";
+              return false;
+            }
+            emitLoadImm(sc7, subMask);
+            emit(RbcInst::RRR(OP_And, sc6, sc6, sc7));
+            emit(RbcInst::RRR(OP_Shl32, sc6, sc6, sc4)); // newSub << sh
+            emit(RbcInst::RRR(OP_Shl32, sc7, sc7, sc4)); // mask << sh
+            emit(RbcInst::RRR(OP_Not, sc7, sc7));
+            emit(RbcInst::RRR(OP_And, sc7, sc3, sc7));
+            emit(RbcInst::RRR(OP_Or, sc6, sc7, sc6)); // newWord
+            emit(RbcInst::RRR(OP_Mov, sc7, sc3));
+            emit(RbcInst::RRR(OP_AtomicCas32, sc7, sc0, sc6));
+            emit(RbcInst::RRR(OP_ICmpNe, sc6, sc7, sc3));
+            emit(RbcInst::RI16(OP_BrTrue, sc6, static_cast<uint16_t>(loopPc)));
+            commitDst(RMW, sc5);
+            continue;
+          }
           // CAS retry loop for all linear-memory AtomicRMW ops (32-bit & 64-bit)
-          bool is32 = (sz <= 4);
+          bool is32 = (sz == 4);
           uint32_t loopPc = static_cast<uint32_t>(code.size());
           emit(RbcInst::RRR(is32 ? OP_MemLoad32U : OP_MemLoad64, sc3, ptr, 0)); // old
           switch (RMW->getOperation()) {
@@ -1514,7 +1661,8 @@ struct ModuleEmitter {
             emit(RbcInst::RI16(OP_StoreGlobal, sp, static_cast<uint16_t>(B.spGlobalIdx)));
             continue;
           }
-          if (id == Intrinsic::expect || id == Intrinsic::expect_with_probability) {
+          if (id == Intrinsic::expect || id == Intrinsic::expect_with_probability ||
+              id == Intrinsic::threadlocal_address) {
             uint8_t dst = dstRegOf(II, sc1);
             uint8_t v = materialize(II->getArgOperand(0), sc0);
             if (dst != v) emit(RbcInst::RRR(OP_Mov, dst, v));
@@ -1585,6 +1733,30 @@ struct ModuleEmitter {
                 emit(RbcInst::RRR(OP_Or, dst, dst, sc4));
               }
               maskForBits(dst, bw);
+            }
+            commitDst(II, dst);
+            continue;
+          }
+          if (id == Intrinsic::eh_typeid_for) {
+            uint8_t dst = dstRegOf(II, sc0);
+            const Constant *C = dyn_cast<Constant>(II->getArgOperand(0));
+            emitLoadImm(dst, static_cast<int64_t>(GetEhTypeId(C)));
+            commitDst(II, dst);
+            continue;
+          }
+          if (id == Intrinsic::bitreverse) {
+            uint8_t dst = dstRegOf(II, sc3);
+            uint8_t x = materialize(II->getArgOperand(0), sc0);
+            unsigned bw = II->getType()->getIntegerBitWidth();
+            emitLoadImm(dst, 0);
+            for (unsigned i = 0; i < bw; ++i) {
+              emitLoadImm(sc1, static_cast<int64_t>(i));
+              emit(RbcInst::RRR(OP_ShrU, sc2, x, sc1));
+              emitLoadImm(sc1, 1);
+              emit(RbcInst::RRR(OP_And, sc2, sc2, sc1));
+              emitLoadImm(sc1, static_cast<int64_t>(bw - 1 - i));
+              emit(RbcInst::RRR(OP_Shl, sc2, sc2, sc1));
+              emit(RbcInst::RRR(OP_Or, dst, dst, sc2));
             }
             commitDst(II, dst);
             continue;
@@ -1856,26 +2028,33 @@ struct ModuleEmitter {
           }
         }
 
-        if (auto *Call = dyn_cast<CallInst>(&I)) {
-          const Function *Callee = ResolveDirectCallee(Call->getCalledOperand());
-          // Native RBC64 linear memory intrinsics
-          if (Callee && Callee->getName() == "__rbc_memory_size") {
-            uint8_t dst = dstRegOf(Call, sc0);
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          auto *Inv = dyn_cast<InvokeInst>(CB);
+          const Function *Callee = ResolveDirectCallee(CB->getCalledOperand());
+          // Native RBC64 intrinsics
+          if (!Inv && Callee && Callee->getName() == "__rbc_memory_size") {
+            uint8_t dst = dstRegOf(CB, sc0);
             emit(RbcInst::RRR(OP_MemSize, dst, 0));
-            commitDst(Call, dst);
+            commitDst(CB, dst);
             continue;
           }
-          if (Callee && Callee->getName() == "__rbc_memory_grow") {
-            uint8_t dst = dstRegOf(Call, sc1);
-            uint8_t pages = materialize(Call->getArgOperand(0), sc0);
+          if (!Inv && Callee && Callee->getName() == "__rbc_memory_grow") {
+            uint8_t dst = dstRegOf(CB, sc1);
+            uint8_t pages = materialize(CB->getArgOperand(0), sc0);
             emit(RbcInst::RRR(OP_MemGrow, dst, pages));
-            commitDst(Call, dst);
+            commitDst(CB, dst);
+            continue;
+          }
+          if (Callee && Callee->getName() == "__rbc_ex_throw") {
+            uint8_t tag = materialize(CB->getArgOperand(0), sc0);
+            uint8_t pay = materialize(CB->getArgOperand(1), sc1);
+            emit(RbcInst::RRR(OP_ExThrow, tag, pay));
             continue;
           }
 
-          FunctionType *FTy = Call->getFunctionType();
+          FunctionType *FTy = CB->getFunctionType();
           const unsigned nFixed = FTy->getNumParams();
-          const unsigned nTotal = Call->arg_size();
+          const unsigned nTotal = CB->arg_size();
           const bool isVarArgCall = FTy->isVarArg();
           uint64_t vaBytes = 0;
 
@@ -1887,7 +2066,7 @@ struct ModuleEmitter {
             emit(RbcInst::RRR(OP_SubI64, sc3, sc3, sc0));
             emit(RbcInst::RI16(OP_StoreGlobal, sc3, static_cast<uint16_t>(B.spGlobalIdx)));
             for (unsigned i = 0; i < nVar; ++i) {
-              uint8_t vr = materialize(Call->getArgOperand(nFixed + i), sc0);
+              uint8_t vr = materialize(CB->getArgOperand(nFixed + i), sc0);
               if (i == 0) {
                 emit(RbcInst::RRR(OP_MemStore64, sc3, vr, 0));
               } else {
@@ -1899,13 +2078,17 @@ struct ModuleEmitter {
           }
 
           for (unsigned a = 0; a < nFixed; ++a) {
-            uint8_t ar = materialize(Call->getArgOperand(a), sc0);
+            uint8_t ar = materialize(CB->getArgOperand(a), sc0);
             emit(RbcInst::RRR(OP_PushArg, ar, 0));
           }
           if (isVarArgCall)
             emit(RbcInst::RRR(OP_PushArg, sc3, 0)); // trailing va_ptr param
 
-          uint8_t dst = Call->getType()->isVoidTy() ? sc0 : dstRegOf(Call, sc2);
+          uint32_t pushHandlerPc = 0;
+          if (Inv)
+            pushHandlerPc = emit(RbcInst::RI16(OP_ExPushHandler, 0, 0));
+
+          uint8_t dst = CB->getType()->isVoidTy() ? sc0 : dstRegOf(CB, sc2);
           if (Callee) {
             if (FuncIdx.count(Callee)) {
               emit(RbcInst::RI16(OP_Call, dst, static_cast<uint16_t>(FuncIdx[Callee])));
@@ -1916,9 +2099,12 @@ struct ModuleEmitter {
               return false;
             }
           } else {
-            uint8_t fnReg = materialize(Call->getCalledOperand(), sc1);
+            uint8_t fnReg = materialize(CB->getCalledOperand(), sc1);
             emit(RbcInst::RRR(OP_CallTableIndirect, dst, fnReg));
           }
+
+          if (Inv)
+            emit(RbcInst::RRR(OP_ExPopHandler, 0, 0));
 
           if (isVarArgCall) {
             emit(RbcInst::RI16(OP_LoadGlobal, sc0, static_cast<uint16_t>(B.spGlobalIdx)));
@@ -1926,8 +2112,75 @@ struct ModuleEmitter {
             emit(RbcInst::RRR(OP_AddI64, sc0, sc0, sc1));
             emit(RbcInst::RI16(OP_StoreGlobal, sc0, static_cast<uint16_t>(B.spGlobalIdx)));
           }
-          if (!Call->getType()->isVoidTy())
-            commitDst(Call, dst);
+          if (!CB->getType()->isVoidTy())
+            commitDst(CB, dst);
+
+          if (Inv) {
+            BasicBlock *NormBB = Inv->getNormalDest();
+            BasicBlock *UnwBB  = Inv->getUnwindDest();
+            emitPhiMoves(&BB, NormBB);
+            uint32_t jNorm = emit(RbcInst::RI16(OP_Jmp, 0, 0));
+            patches.push_back({jNorm, NormBB});
+            if (UnwBB->phis().empty()) {
+              patches.push_back({pushHandlerPc, UnwBB});
+            } else {
+              uint32_t stubPc = static_cast<uint32_t>(code.size());
+              code[pushHandlerPc] = RbcInst::RI16(OP_ExPushHandler, 0, static_cast<uint16_t>(stubPc));
+              emitPhiMoves(&BB, UnwBB);
+              uint32_t jUnw = emit(RbcInst::RI16(OP_Jmp, 0, 0));
+              patches.push_back({jUnw, UnwBB});
+            }
+          }
+          continue;
+        }
+
+        if (auto *LP = dyn_cast<LandingPadInst>(&I)) {
+          // Catch active exception payload into sc6, restore sp to frameReg
+          emit(RbcInst::RRR(OP_ExCatch, sc6, sc7));
+          if (needFrame)
+            emit(RbcInst::RI16(OP_StoreGlobal, frameReg, static_cast<uint16_t>(B.spGlobalIdx)));
+          emitLoadImm(sc7, 0); // default selector = 0 (cleanup)
+          SmallVector<uint32_t, 8> doneJmps;
+          for (unsigned ci = 0; ci < LP->getNumClauses(); ++ci) {
+            if (!LP->isCatch(ci)) continue;
+            Constant *Clause = LP->getClause(ci);
+            EnsureEhMatchCallee();
+            emit(RbcInst::RRR(OP_PushArg, sc6, 0)); // unwind_exc
+            if (isa<ConstantPointerNull>(Clause)) {
+              emitLoadImm(sc0, 0);
+              emit(RbcInst::RRR(OP_PushArg, sc0, 0));
+            } else {
+              materializeConst(Clause, sc0);
+              emit(RbcInst::RRR(OP_PushArg, sc0, 0));
+            }
+            if (EhMatchFuncIdx != kNoEntryIndex)
+              emit(RbcInst::RI16(OP_Call, sc1, static_cast<uint16_t>(EhMatchFuncIdx)));
+            else
+              emit(RbcInst::RI16(OP_CallImport, sc1, EhMatchImportIdx));
+            uint32_t brNoMatch = emit(RbcInst::RI16(OP_BrFalse, sc1, 0));
+            emitLoadImm(sc7, static_cast<int64_t>(GetEhTypeId(Clause)));
+            doneJmps.push_back(emit(RbcInst::RI16(OP_Jmp, 0, 0)));
+            code[brNoMatch] = RbcInst::RI16(OP_BrFalse, sc1, static_cast<uint16_t>(code.size()));
+          }
+          if (!LP->isCleanup()) {
+            // No catch matched and no cleanup -> rethrow up the call stack
+            emitEpilogue();
+            emitLoadImm(sc0, 0);
+            emit(RbcInst::RRR(OP_ExThrow, sc0, sc6));
+          }
+          uint32_t donePc = static_cast<uint32_t>(code.size());
+          for (uint32_t jp : doneJmps)
+            code[jp] = RbcInst::RI16(OP_Jmp, 0, static_cast<uint16_t>(donePc));
+          storeLoc(vloc[LP], sc6);
+          if (vlocHi.count(LP)) storeLoc(vlocHi[LP], sc7);
+          continue;
+        }
+
+        if (auto *Res = dyn_cast<ResumeInst>(&I)) {
+          uint8_t exc = materialize(Res->getValue(), sc2);
+          emitEpilogue();
+          emitLoadImm(sc0, 0);
+          emit(RbcInst::RRR(OP_ExThrow, sc0, exc));
           continue;
         }
 
@@ -2067,7 +2320,8 @@ struct ModuleEmitter {
     // 2. Assign indices to defined functions & external imports
     for (Function &F : M) {
       if (F.isIntrinsic()) continue;
-      if (F.getName() == "__rbc_memory_size" || F.getName() == "__rbc_memory_grow")
+      if (F.getName() == "__rbc_memory_size" || F.getName() == "__rbc_memory_grow" ||
+          F.getName() == "__rbc_ex_throw")
         continue;
       if (F.isDeclaration()) {
         if (F.hasExternalWeakLinkage() && !F.hasFnAttribute("rbc-import-module"))
@@ -2107,24 +2361,48 @@ struct ModuleEmitter {
       }
     }
 
-    // 3. Layout globals into linear memory
+    // 3. Layout globals into linear memory (regular .data + separate .tdata TLS template)
     uint64_t cursor = 0;
+    uint64_t tlsCursor = 0;
     for (GlobalVariable &GV : M.globals()) {
       if (GV.isDeclaration()) continue;
       if (GV.getName().starts_with("llvm.")) continue;
       uint64_t align = std::max<uint64_t>(GV.getAlign() ? GV.getAlign()->value() : 8, 8);
-      cursor = (cursor + align - 1) & ~(align - 1);
-      GlobalAddr[&GV] = B.dataSegOffset + cursor;
-      cursor += DL.getTypeAllocSize(GV.getValueType());
+      if (GV.isThreadLocal()) {
+        tlsCursor = (tlsCursor + align - 1) & ~(align - 1);
+        TlsAddr[&GV] = tlsCursor;
+        tlsCursor += DL.getTypeAllocSize(GV.getValueType());
+      } else {
+        cursor = (cursor + align - 1) & ~(align - 1);
+        GlobalAddr[&GV] = B.dataSegOffset + cursor;
+        cursor += DL.getTypeAllocSize(GV.getValueType());
+      }
     }
     B.dataSegBytes.assign(static_cast<size_t>(cursor), 0);
     for (GlobalVariable &GV : M.globals()) {
-      if (GV.isDeclaration() || GV.getName().starts_with("llvm.")) continue;
+      if (GV.isDeclaration() || GV.isThreadLocal() || GV.getName().starts_with("llvm.")) continue;
       if (GV.hasInitializer())
-        WriteConstantBytes(GV.getInitializer(), GlobalAddr[&GV] - B.dataSegOffset);
+        WriteConstantBytesInto(GV.getInitializer(), B.dataSegBytes,
+                               GlobalAddr[&GV] - B.dataSegOffset, true);
     }
 
     uint64_t totalMemEnd = B.dataSegOffset + cursor;
+    if (tlsCursor > 0) {
+      tlsCursor = (tlsCursor + 15ULL) & ~15ULL;
+      uint64_t tlsOff = (totalMemEnd + 15ULL) & ~15ULL;
+      B.tlsSegOffset = static_cast<uint32_t>(tlsOff);
+      B.tlsTemplateSize = static_cast<uint32_t>(tlsCursor);
+      B.tlsSegBytes.assign(static_cast<size_t>(tlsCursor), 0);
+      for (GlobalVariable &GV : M.globals()) {
+        if (GV.isDeclaration() || !GV.isThreadLocal() || GV.getName().starts_with("llvm.")) continue;
+        if (GV.hasInitializer())
+          WriteConstantBytesInto(GV.getInitializer(), B.tlsSegBytes, TlsAddr[&GV], false);
+      }
+      B.tlsBaseGlobalIdx = static_cast<uint32_t>(B.globals.size());
+      B.globals.push_back(static_cast<int64_t>(tlsOff));
+      totalMemEnd = tlsOff + tlsCursor;
+    }
+
     uint32_t dataPages = static_cast<uint32_t>((totalMemEnd + kPageSize - 1) / kPageSize);
     if (B.isLdl) {
       B.initialPages = std::max<uint32_t>(1u, dataPages) + PicStackPages;
@@ -2402,6 +2680,19 @@ int main(int argc, char **argv) {
   if (!ResolveArchives(L, *Composite, Ctx, Archives, argv[0])) {
     errs() << "[rbc-ld] ResolveArchives failed\n";
     return 1;
+  }
+
+  // Scalarize any LLVM vector ops into pure 64-bit scalar RBC instructions
+  {
+    PassBuilder PB(Ctx);
+    FunctionAnalysisManager FAM;
+    PB.registerFunctionAnalyses(FAM);
+    ScalarizerPassOptions Opts;
+    Opts.ScalarizeVariableInsertExtract = true;
+    Opts.ScalarizeLoadStore = true;
+    ScalarizerPass SP(Opts);
+    for (Function &F : *Composite)
+      if (!F.isDeclaration()) SP.run(F, FAM);
   }
 
   RbcBuilder B;
