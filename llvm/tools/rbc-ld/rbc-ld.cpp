@@ -194,6 +194,10 @@ enum RbcOp : uint8_t {
   OP_BrTrueWide        = 0xEF,
   OP_BrFalseWide       = 0xF0,
   OP_ExPushHandlerWide = 0xF1,
+  OP_LoadConst32       = 0xF2,
+  OP_Call32            = 0xF3,
+  OP_MemLoad64Slot     = 0xF4,
+  OP_MemStore64Slot    = 0xF5,
 };
 
 struct RbcInst {
@@ -330,7 +334,7 @@ struct RbcBuilder {
   std::vector<RbcInst> insts;
   std::string strtab;
   StringMap<uint32_t> strCache;
-  DenseMap<int64_t, uint16_t> intConstCache;
+  DenseMap<int64_t, uint32_t> intConstCache;
 
   RbcBuilder() { strtab.push_back('\0'); }
 
@@ -348,10 +352,10 @@ struct RbcBuilder {
     return intConstCache.count(v) != 0;
   }
 
-  uint16_t AddIntConst(int64_t v) {
+  uint32_t AddIntConst(int64_t v) {
     auto it = intConstCache.find(v);
     if (it != intConstCache.end()) return it->second;
-    uint16_t idx = static_cast<uint16_t>(consts.size());
+    uint32_t idx = static_cast<uint32_t>(consts.size());
     RbcConstDesc c{};
     c.kind = 1; // Int64
     c.rawValue = static_cast<uint64_t>(v);
@@ -728,6 +732,47 @@ struct ModuleEmitter {
     DenseMap<const Value *, VLoc> vloc;
     DenseMap<const Value *, VLoc> vlocHi; // 2nd slot for 2-element aggregates (cmpxchg, overflow, pair structs)
     DenseMap<const AllocaInst *, uint64_t> allocaOff;
+    DenseMap<const GetElementPtrInst *, uint64_t> fusedGeps;
+
+    auto canFuseMemOff = [](uint64_t sz, uint64_t off) -> bool {
+      if (sz == 8 && off <= 2040 && (off & 7) == 0) return true;
+      return (sz == 1 || sz == 2 || sz == 4 || sz == 8) && off <= 255;
+    };
+
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        auto *GEP = dyn_cast<GetElementPtrInst>(&I);
+        if (!GEP || GEP->use_empty()) continue;
+        APInt apOff(64, 0);
+        if (!GEP->accumulateConstantOffset(DL, apOff)) continue;
+        int64_t sOff = apOff.getSExtValue();
+        if (sOff < 0 || sOff > 2040) continue;
+        uint64_t uOff = static_cast<uint64_t>(sOff);
+        bool allFusable = true;
+        for (const Use &U : GEP->uses()) {
+          const User *Usr = U.getUser();
+          if (auto *LI = dyn_cast<LoadInst>(Usr)) {
+            if (U.getOperandNo() != LoadInst::getPointerOperandIndex() ||
+                IsPairAggregateType(LI->getType()) ||
+                !canFuseMemOff(DL.getTypeStoreSize(LI->getType()), uOff)) {
+              allFusable = false;
+              break;
+            }
+          } else if (auto *SI = dyn_cast<StoreInst>(Usr)) {
+            if (U.getOperandNo() != StoreInst::getPointerOperandIndex() ||
+                IsPairAggregateType(SI->getValueOperand()->getType()) ||
+                !canFuseMemOff(DL.getTypeStoreSize(SI->getValueOperand()->getType()), uOff)) {
+              allFusable = false;
+              break;
+            }
+          } else {
+            allFusable = false;
+            break;
+          }
+        }
+        if (allFusable) fusedGeps[GEP] = uOff;
+      }
+    }
 
     uint64_t frameSize = 0;
     size_t totalSlots = F.arg_size() + (F.isVarArg() ? 1 : 0);
@@ -747,6 +792,8 @@ struct ModuleEmitter {
           }
         }
         if (!I.getType()->isVoidTy()) {
+          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP))
+            continue;
           totalSlots += IsPairAggregateType(I.getType()) ? 2 : 1;
         }
       }
@@ -783,6 +830,8 @@ struct ModuleEmitter {
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
         if (!I.getType()->isVoidTy()) {
+          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP))
+            continue;
           vloc[&I] = allocSlot();
           if (IsPairAggregateType(I.getType()))
             vlocHi[&I] = allocSlot();
@@ -850,24 +899,13 @@ struct ModuleEmitter {
     auto emitLoadImm = [&](uint8_t dst, int64_t val) {
       if (val >= -32768LL && val <= 32767LL) {
         emit(RbcInst::RI16(OP_LoadImm16, dst, static_cast<uint16_t>(static_cast<int16_t>(val))));
-      } else if (B.HasIntConst(val) || B.consts.size() < 65530u) {
-        uint16_t cIdx = B.AddIntConst(val);
-        emit(RbcInst::RI16(OP_LoadConst, dst, cIdx));
       } else {
-        // Constant pool full (>= 65530): synthesize 64-bit value inline via 15-bit positive chunks
-        uint64_t u = static_cast<uint64_t>(val);
-        int shift = 60;
-        while (shift > 0 && ((u >> shift) & 0x7FFFULL) == 0) shift -= 15;
-        emit(RbcInst::RI16(OP_LoadImm16, dst, static_cast<uint16_t>((u >> shift) & 0x7FFFULL)));
-        while (shift > 0) {
-          shift -= 15;
-          emit(RbcInst::RI16(OP_LoadImm16, scImm, 15));
-          emit(RbcInst::RRR(OP_Shl, dst, dst, scImm));
-          uint16_t chunk = static_cast<uint16_t>((u >> shift) & 0x7FFFULL);
-          if (chunk != 0) {
-            emit(RbcInst::RI16(OP_LoadImm16, scImm, chunk));
-            emit(RbcInst::RRR(OP_Or, dst, dst, scImm));
-          }
+        uint32_t cIdx = B.AddIntConst(val);
+        if (cIdx <= 65535u) {
+          emit(RbcInst::RI16(OP_LoadConst, dst, static_cast<uint16_t>(cIdx)));
+        } else {
+          emit(RbcInst::RRR(OP_LoadConst32, dst, 0, 0));
+          emit(RbcInst::RawU32(cIdx));
         }
       }
     };
@@ -876,8 +914,8 @@ struct ModuleEmitter {
       if (fIdx <= 65535u) {
         emit(RbcInst::RI16(OP_Call, dst, static_cast<uint16_t>(fIdx)));
       } else {
-        emitLoadImm(sc0, static_cast<int64_t>(fIdx));
-        emit(RbcInst::RRR(OP_CallIndirect, dst, sc0));
+        emit(RbcInst::RRR(OP_Call32, dst, 0, 0));
+        emit(RbcInst::RawU32(fIdx));
       }
     };
 
@@ -885,6 +923,8 @@ struct ModuleEmitter {
       if (!loc.spilled) return loc.reg;
       if (loc.off == 0) {
         emit(RbcInst::RRR(OP_MemLoad64, tmp, frameReg, 0));
+      } else if (loc.off <= 2040 && (loc.off & 7) == 0) {
+        emit(RbcInst::RRR(OP_MemLoad64Slot, tmp, frameReg, static_cast<uint8_t>(loc.off / 8)));
       } else {
         emitLoadImm(sc5, static_cast<int64_t>(loc.off));
         emit(RbcInst::RRR(OP_AddI64, sc5, frameReg, sc5));
@@ -900,6 +940,8 @@ struct ModuleEmitter {
       }
       if (loc.off == 0) {
         emit(RbcInst::RRR(OP_MemStore64, frameReg, valReg, 0));
+      } else if (loc.off <= 2040 && (loc.off & 7) == 0) {
+        emit(RbcInst::RRR(OP_MemStore64Slot, frameReg, valReg, static_cast<uint8_t>(loc.off / 8)));
       } else {
         emitLoadImm(sc5, static_cast<int64_t>(loc.off));
         emit(RbcInst::RRR(OP_AddI64, sc5, frameReg, sc5));
@@ -1206,6 +1248,44 @@ struct ModuleEmitter {
         emit(RbcInst::RRR(op, addrReg, valReg, 0));
         off += step;
       }
+    };
+
+    auto emitMemLoadWithOff = [&](uint8_t dst, uint8_t ptr, uint64_t sz, uint64_t off) {
+      if (sz == 8 && off > 0 && off <= 2040 && (off & 7) == 0) {
+        emit(RbcInst::RRR(OP_MemLoad64Slot, dst, ptr, static_cast<uint8_t>(off / 8)));
+        return;
+      }
+      if ((sz == 1 || sz == 2 || sz == 4 || sz == 8) && off <= 255) {
+        uint8_t op = (sz == 1) ? OP_MemLoad8U : (sz == 2) ? OP_MemLoad16U
+                   : (sz == 4) ? OP_MemLoad32U : OP_MemLoad64;
+        emit(RbcInst::RRR(op, dst, ptr, static_cast<uint8_t>(off)));
+        return;
+      }
+      if (off != 0) {
+        emitLoadImm(sc4, static_cast<int64_t>(off));
+        emit(RbcInst::RRR(OP_AddI64, sc4, ptr, sc4));
+        ptr = sc4;
+      }
+      emitMemLoadSized(dst, ptr, sz);
+    };
+
+    auto emitMemStoreWithOff = [&](uint8_t ptr, uint8_t val, uint64_t sz, uint64_t off) {
+      if (sz == 8 && off > 0 && off <= 2040 && (off & 7) == 0) {
+        emit(RbcInst::RRR(OP_MemStore64Slot, ptr, val, static_cast<uint8_t>(off / 8)));
+        return;
+      }
+      if ((sz == 1 || sz == 2 || sz == 4 || sz == 8) && off <= 255) {
+        uint8_t op = (sz == 1) ? OP_MemStore8 : (sz == 2) ? OP_MemStore16
+                   : (sz == 4) ? OP_MemStore32 : OP_MemStore64;
+        emit(RbcInst::RRR(op, ptr, val, static_cast<uint8_t>(off)));
+        return;
+      }
+      if (off != 0) {
+        emitLoadImm(sc4, static_cast<int64_t>(off));
+        emit(RbcInst::RRR(OP_AddI64, sc4, ptr, sc4));
+        ptr = sc4;
+      }
+      emitMemStoreSized(ptr, val, sz);
     };
 
     for (BasicBlock &BB : F) {
@@ -1561,6 +1641,7 @@ struct ModuleEmitter {
         }
 
         if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          if (fusedGeps.count(GEP)) continue;
           uint8_t dst = dstRegOf(GEP, sc3);
           uint8_t base = materialize(GEP->getPointerOperand(), sc0);
           if (dst != base) emit(RbcInst::RRR(OP_Mov, dst, base));
@@ -1614,23 +1695,30 @@ struct ModuleEmitter {
         }
 
         if (auto *LI = dyn_cast<LoadInst>(&I)) {
-          uint8_t ptr = materialize(LI->getPointerOperand(), sc0);
+          const Value *ptrVal = LI->getPointerOperand();
+          uint64_t fusedOff = 0;
+          if (auto *G = dyn_cast<GetElementPtrInst>(ptrVal)) {
+            auto fit = fusedGeps.find(G);
+            if (fit != fusedGeps.end()) {
+              ptrVal = G->getPointerOperand();
+              fusedOff = fit->second;
+            }
+          }
+          uint8_t ptr = materialize(ptrVal, sc0);
           if (LI->isAtomic()) emit(RbcInst::RRR(OP_Fence, 0, 0));
           if (auto *ST = dyn_cast<StructType>(LI->getType()); ST && ST->getNumElements() == 2) {
             const StructLayout *SL = DL.getStructLayout(ST);
             uint64_t sz0 = DL.getTypeStoreSize(ST->getElementType(0));
             uint64_t sz1 = DL.getTypeStoreSize(ST->getElementType(1));
             uint64_t off1 = SL->getElementOffset(1);
-            emitMemLoadSized(sc1, ptr, sz0);
+            emitMemLoadWithOff(sc1, ptr, sz0, 0);
             storeLoc(vloc[LI], sc1);
-            emitLoadImm(sc2, static_cast<int64_t>(off1));
-            emit(RbcInst::RRR(OP_AddI64, sc2, ptr, sc2));
-            emitMemLoadSized(sc1, sc2, sz1);
+            emitMemLoadWithOff(sc1, ptr, sz1, off1);
             storeLoc(vlocHi[LI], sc1);
           } else {
             uint8_t dst = dstRegOf(LI, sc1);
             uint64_t sz = DL.getTypeStoreSize(LI->getType());
-            emitMemLoadSized(dst, ptr, sz);
+            emitMemLoadWithOff(dst, ptr, sz, fusedOff);
             commitDst(LI, dst);
           }
           if (LI->isAtomic()) emit(RbcInst::RRR(OP_Fence, 0, 0));
@@ -1638,7 +1726,16 @@ struct ModuleEmitter {
         }
 
         if (auto *SI = dyn_cast<StoreInst>(&I)) {
-          uint8_t ptr = materialize(SI->getPointerOperand(), sc1);
+          const Value *ptrVal = SI->getPointerOperand();
+          uint64_t fusedOff = 0;
+          if (auto *G = dyn_cast<GetElementPtrInst>(ptrVal)) {
+            auto fit = fusedGeps.find(G);
+            if (fit != fusedGeps.end()) {
+              ptrVal = G->getPointerOperand();
+              fusedOff = fit->second;
+            }
+          }
+          uint8_t ptr = materialize(ptrVal, sc1);
           Type *VTy = SI->getValueOperand()->getType();
           if (SI->isAtomic()) emit(RbcInst::RRR(OP_Fence, 0, 0));
           if (auto *ST = dyn_cast<StructType>(VTy); ST && ST->getNumElements() == 2) {
@@ -1647,17 +1744,13 @@ struct ModuleEmitter {
             uint64_t sz1 = DL.getTypeStoreSize(ST->getElementType(1));
             uint64_t off1 = SL->getElementOffset(1);
             uint8_t lo = materialize(SI->getValueOperand(), sc0);
-            emitMemStoreSized(ptr, lo, sz0);
-            uint8_t hi = vlocHi.count(SI->getValueOperand())
-                             ? loadLoc(vlocHi[SI->getValueOperand()], sc0)
-                             : (emitLoadImm(sc0, 0), sc0);
-            emitLoadImm(sc2, static_cast<int64_t>(off1));
-            emit(RbcInst::RRR(OP_AddI64, sc2, ptr, sc2));
-            emitMemStoreSized(sc2, hi, sz1);
+            emitMemStoreWithOff(ptr, lo, sz0, 0);
+            uint8_t hi = materializeHi(SI->getValueOperand(), sc0);
+            emitMemStoreWithOff(ptr, hi, sz1, off1);
           } else {
             uint8_t val = materialize(SI->getValueOperand(), sc0);
             uint64_t sz = DL.getTypeStoreSize(VTy);
-            emitMemStoreSized(ptr, val, sz);
+            emitMemStoreWithOff(ptr, val, sz, fusedOff);
           }
           if (SI->isAtomic()) emit(RbcInst::RRR(OP_Fence, 0, 0));
           continue;
@@ -2433,6 +2526,8 @@ struct ModuleEmitter {
               uint8_t vr = materialize(CB->getArgOperand(nFixed + i), sc0);
               if (i == 0) {
                 emit(RbcInst::RRR(OP_MemStore64, sc3, vr, 0));
+              } else if (i <= 255) {
+                emit(RbcInst::RRR(OP_MemStore64Slot, sc3, vr, static_cast<uint8_t>(i)));
               } else {
                 emitLoadImm(sc1, static_cast<int64_t>(i * 8));
                 emit(RbcInst::RRR(OP_AddI64, sc1, sc3, sc1));
@@ -2815,15 +2910,8 @@ struct ModuleEmitter {
       if (tgtIdx <= 65535u) {
         tramp.push_back(RbcInst::RI16(OP_Call, retReg, static_cast<uint16_t>(tgtIdx)));
       } else {
-        uint8_t tmpR = nParams + 1;
-        uint8_t shR = nParams + 2;
-        uint64_t u = tgtIdx;
-        tramp.push_back(RbcInst::RI16(OP_LoadImm16, tmpR, static_cast<uint16_t>((u >> 15) & 0x7FFFULL)));
-        tramp.push_back(RbcInst::RI16(OP_LoadImm16, shR, 15));
-        tramp.push_back(RbcInst::RRR(OP_Shl, tmpR, tmpR, shR));
-        tramp.push_back(RbcInst::RI16(OP_LoadImm16, shR, static_cast<uint16_t>(u & 0x7FFFULL)));
-        tramp.push_back(RbcInst::RRR(OP_Or, tmpR, tmpR, shR));
-        tramp.push_back(RbcInst::RRR(OP_CallIndirect, retReg, tmpR));
+        tramp.push_back(RbcInst::RRR(OP_Call32, retReg, 0, 0));
+        tramp.push_back(RbcInst::RawU32(tgtIdx));
       }
       if (Target->getReturnType()->isVoidTy())
         tramp.push_back(RbcInst::RRR(OP_RetVoid, 0, 0));
@@ -2850,22 +2938,13 @@ struct ModuleEmitter {
       auto emitImmS = [&](uint8_t dst, int64_t v) {
         if (v >= -32768LL && v <= 32767LL) {
           emitS(RbcInst::RI16(OP_LoadImm16, dst, static_cast<uint16_t>(static_cast<int16_t>(v))));
-        } else if (B.HasIntConst(v) || B.consts.size() < 65530u) {
-          emitS(RbcInst::RI16(OP_LoadConst, dst, B.AddIntConst(v)));
         } else {
-          uint64_t u = static_cast<uint64_t>(v);
-          int shift = 60;
-          while (shift > 0 && ((u >> shift) & 0x7FFFULL) == 0) shift -= 15;
-          emitS(RbcInst::RI16(OP_LoadImm16, dst, static_cast<uint16_t>((u >> shift) & 0x7FFFULL)));
-          while (shift > 0) {
-            shift -= 15;
-            emitS(RbcInst::RI16(OP_LoadImm16, 3, 15));
-            emitS(RbcInst::RRR(OP_Shl, dst, dst, 3));
-            uint16_t chunk = static_cast<uint16_t>((u >> shift) & 0x7FFFULL);
-            if (chunk != 0) {
-              emitS(RbcInst::RI16(OP_LoadImm16, 3, chunk));
-              emitS(RbcInst::RRR(OP_Or, dst, dst, 3));
-            }
+          uint32_t cIdx = B.AddIntConst(v);
+          if (cIdx <= 65535u) {
+            emitS(RbcInst::RI16(OP_LoadConst, dst, static_cast<uint16_t>(cIdx)));
+          } else {
+            emitS(RbcInst::RRR(OP_LoadConst32, dst, 0, 0));
+            emitS(RbcInst::RawU32(cIdx));
           }
         }
       };
@@ -2889,8 +2968,8 @@ struct ModuleEmitter {
         if (cIdx <= 65535u) {
           emitS(RbcInst::RI16(OP_Call, 0, static_cast<uint16_t>(cIdx)));
         } else {
-          emitImmS(1, static_cast<int64_t>(cIdx));
-          emitS(RbcInst::RRR(OP_CallIndirect, 0, 1));
+          emitS(RbcInst::RRR(OP_Call32, 0, 0, 0));
+          emitS(RbcInst::RawU32(cIdx));
         }
       }
       emitS(RbcInst::RRR(OP_RetVoid, 0, 0));
