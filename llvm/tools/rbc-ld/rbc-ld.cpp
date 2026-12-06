@@ -509,6 +509,9 @@ struct ModuleEmitter {
     auto it = IndirectSlot.find(F);
     if (it != IndirectSlot.end()) return it->second;
     if (B.indirectTable.empty()) B.indirectTable.push_back(kNoEntryIndex); // slot 0 = NULL
+    // Itanium 64-bit C++ ABI uses bit 0 of member-function pointers to distinguish
+    // virtual vtable offsets (odd) from direct function pointers (even).
+    if (B.indirectTable.size() & 1u) B.indirectTable.push_back(kNoEntryIndex);
     uint32_t slot = static_cast<uint32_t>(B.indirectTable.size());
     uint32_t fIdx = FuncIdx.count(F) ? FuncIdx[F] : kNoEntryIndex;
     B.indirectTable.push_back(fIdx);
@@ -1962,6 +1965,16 @@ struct ModuleEmitter {
             emit(RbcInst::RRR(f32 ? OP_FMulF32 : OP_FMulF64, sc0, a, b));
             emit(RbcInst::RRR(f32 ? OP_FAddF32 : OP_FAddF64, dst, sc0, c));
             commitDst(II, dst);
+            continue;
+          }
+          if (id == Intrinsic::modf) {
+            // llvm.modf returns {frac, intpart} where intpart = trunc(x), frac = x - intpart
+            uint8_t x = materialize(II->getArgOperand(0), sc0);
+            bool f32 = II->getArgOperand(0)->getType()->isFloatTy();
+            emit(RbcInst::RRR(f32 ? OP_FTruncF32 : OP_FTruncF64, sc1, x));
+            emit(RbcInst::RRR(f32 ? OP_FSubF32 : OP_FSubF64, sc2, x, sc1));
+            storeLoc(vloc[II], sc2);
+            if (vlocHi.count(II)) storeLoc(vlocHi[II], sc1);
             continue;
           }
           if (id == Intrinsic::uadd_with_overflow || id == Intrinsic::usub_with_overflow ||
