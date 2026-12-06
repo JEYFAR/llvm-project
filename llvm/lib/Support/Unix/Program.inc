@@ -161,12 +161,108 @@ toNullTerminatedCStringArray(ArrayRef<StringRef> Strings, StringSaver &Saver) {
   return Result;
 }
 
+#ifdef __RUNNER_SUBOS__
+extern "C" {
+__attribute__((import_module("Process"), import_name("execCaptureMem")))
+int64_t llvm_rbc_proc_exec_capture_mem(int64_t cmdPtr, int64_t cmdLen,
+                                       int64_t cwdPtr, int64_t cwdLen,
+                                       int64_t outPtr, int64_t outCap);
+}
+
+static int g_runner_proc_rc[64];
+static int g_runner_proc_next = 0;
+
+static void runnerAppendQuotedArg(std::string &Out, StringRef Arg, bool IsExe) {
+  if (!Out.empty())
+    Out.push_back(' ');
+  bool NeedQuotes = Arg.empty();
+  for (char c : Arg) {
+    if (c == ' ' || c == '\t' || c == '"' || c == '&' || c == '|' ||
+        c == '<' || c == '>' || c == '^' || (IsExe && c == '/')) {
+      NeedQuotes = true;
+      break;
+    }
+  }
+  if (NeedQuotes)
+    Out.push_back('"');
+  for (char c : Arg) {
+    if (c == '"')
+      Out.append("\\\"");
+    else
+      Out.push_back(c);
+  }
+  if (NeedQuotes)
+    Out.push_back('"');
+}
+#endif
+
 static bool Execute(ProcessInfo &PI, StringRef Program,
                     ArrayRef<StringRef> Args,
                     std::optional<ArrayRef<StringRef>> Env,
                     ArrayRef<std::optional<StringRef>> Redirects,
                     unsigned MemoryLimit, std::string *ErrMsg,
                     BitVector *AffinityMask, bool DetachProcess) {
+#ifdef __RUNNER_SUBOS__
+  (void)Env;
+  (void)MemoryLimit;
+  (void)AffinityMask;
+  (void)DetachProcess;
+  std::string Cmd;
+  runnerAppendQuotedArg(Cmd, Program, true);
+  for (size_t i = 1; i < Args.size(); ++i)
+    runnerAppendQuotedArg(Cmd, Args[i], false);
+  char CwdBuf[1024]{};
+  const char *Cwd = ::getcwd(CwdBuf, sizeof(CwdBuf));
+  if (!Cwd)
+    Cwd = "/cwd";
+
+  bool CaptureToFile = false;
+  std::string RedirectPath;
+  if (Redirects.size() > 1 && Redirects[1] && !Redirects[1]->empty()) {
+    CaptureToFile = true;
+    RedirectPath = Redirects[1]->str();
+  }
+
+  int64_t Rc = -1;
+  if (!CaptureToFile) {
+    Rc = llvm_rbc_proc_exec_capture_mem(
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(Cmd.data())),
+        static_cast<int64_t>(Cmd.size()),
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(Cwd)),
+        static_cast<int64_t>(std::strlen(Cwd)), 0, 0);
+  } else {
+    static constexpr size_t kCapBytes = 512u * 1024u + 8u;
+    std::vector<uint8_t> Cap(kCapBytes, 0);
+    Rc = llvm_rbc_proc_exec_capture_mem(
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(Cmd.data())),
+        static_cast<int64_t>(Cmd.size()),
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(Cwd)),
+        static_cast<int64_t>(std::strlen(Cwd)),
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(Cap.data())),
+        static_cast<int64_t>(Cap.size()));
+    uint64_t Got = 0;
+    std::memcpy(&Got, Cap.data(), 8);
+    if (Got > kCapBytes - 8u)
+      Got = kCapBytes - 8u;
+    int Fd = ::open(RedirectPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (Fd >= 0) {
+      if (Got > 0)
+        (void)::write(Fd, Cap.data() + 8, static_cast<size_t>(Got));
+      ::close(Fd);
+    }
+  }
+  if (Rc < 0) {
+    if (ErrMsg)
+      *ErrMsg = "Runner SubOS Process.execCaptureMem failed";
+    return false;
+  }
+  int Slot = g_runner_proc_next++ & 63;
+  g_runner_proc_rc[Slot] = static_cast<int>(Rc);
+  PI.Pid = 1000 + Slot;
+  PI.Process = PI.Pid;
+  PI.ReturnCode = static_cast<int>(Rc);
+  return true;
+#else
   assert(!AffinityMask && "Starting a process with an affinity mask is "
                           "currently not supported on Unix!");
 
@@ -329,6 +425,7 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
   PI.Process = child;
 
   return true;
+#endif // __RUNNER_SUBOS__
 }
 
 namespace llvm {
@@ -382,6 +479,16 @@ ProcessInfo llvm::sys::Wait(const ProcessInfo &PI,
                             std::string *ErrMsg,
                             std::optional<ProcessStatistics> *ProcStat,
                             bool Polling) {
+#ifdef __RUNNER_SUBOS__
+  (void)SecondsToWait;
+  (void)ErrMsg;
+  (void)ProcStat;
+  (void)Polling;
+  ProcessInfo WaitResult = PI;
+  int Slot = (PI.Pid >= 1000 && PI.Pid < 1064) ? (PI.Pid - 1000) : -1;
+  WaitResult.ReturnCode = (Slot >= 0) ? g_runner_proc_rc[Slot] : PI.ReturnCode;
+  return WaitResult;
+#else
   struct sigaction Act, Old;
   assert(PI.Pid && "invalid pid to wait on, process not started?");
 
@@ -492,6 +599,7 @@ ProcessInfo llvm::sys::Wait(const ProcessInfo &PI,
     WaitResult.ReturnCode = -2;
   }
   return WaitResult;
+#endif // __RUNNER_SUBOS__
 }
 
 std::error_code llvm::sys::ChangeStdinMode(fs::OpenFlags Flags) {

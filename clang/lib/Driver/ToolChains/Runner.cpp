@@ -24,9 +24,13 @@ using namespace llvm::opt;
 namespace {
 
 static std::string findBuildRoot(const Driver &D) {
-  // Driver.Dir is typically <root>/build/llvm/bin -> buildRoot is <root>/build
+  // Supports both <root>/build/llvm/bin/clang.exe and <root>/build/bin/clang.ran
   llvm::SmallString<256> P(D.Dir);
-  llvm::sys::path::remove_filename(P); // <root>/build/llvm
+  llvm::sys::path::remove_filename(P); // <root>/build (for build/bin) or <root>/build/llvm
+  llvm::SmallString<256> Probe(P);
+  llvm::sys::path::append(Probe, "musl", "crt1.o");
+  if (llvm::sys::fs::exists(Probe))
+    return std::string(P);
   llvm::sys::path::remove_filename(P); // <root>/build
   return std::string(P);
 }
@@ -103,7 +107,14 @@ void rbc::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   CmdArgs.push_back("-o");
   CmdArgs.push_back(Output.getFilename());
 
+#ifdef __RUNNER_SUBOS__
+  std::string LinkerExe = TC.GetProgramPath("rbc-ld.ran");
+  if (!llvm::sys::fs::exists(LinkerExe))
+    LinkerExe = TC.GetProgramPath("rbc-ld");
+  const char *Exec = Args.MakeArgString(LinkerExe);
+#else
   const char *Exec = Args.MakeArgString(TC.GetProgramPath("rbc-ld"));
+#endif
   C.addCommand(std::make_unique<Command>(JA, *this,
                                          ResponseFileSupport::AtFileUTF8(),
                                          Exec, CmdArgs, Inputs, Output));

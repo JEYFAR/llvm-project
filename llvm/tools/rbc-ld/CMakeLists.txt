@@ -1,11 +1,13 @@
 set(LLVM_LINK_COMPONENTS
+  Analysis
   BinaryFormat
   BitReader
   Core
+  IPO
   IRReader
   Linker
   Object
-  Passes
+  ScalarOpts
   Support
   TransformUtils
   )

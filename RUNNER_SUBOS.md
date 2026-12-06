@@ -19,10 +19,11 @@ Fork maintained on branch **`runner-subos`** to compile C and C++20/23 directly 
 
 ### 3. Direct LLVM IR → RBC64 Linker & Emitter (`llvm/tools/rbc-ld/`)
 - `llvm/tools/rbc-ld/rbc-ld.cpp` + `CMakeLists.txt`:
-  - Links bitcode `.o`/`.bc`/`.ll` and `.a` archives (`llvm::Linker`, `@response_files`, `-L`/`-l`).
-  - Runs `ScalarizerPass` to scalarize any remaining vector IR.
+  - Links bitcode `.o`/`.bc`/`.ll` and `.a` archives (`llvm::Linker`, `@response_files`, `-L`/`-l`, archive deduplication, standard linker compatibility flags like `--gc-sections`).
+  - Runs `InternalizePass` + `GlobalDCEPass` (`--gc-sections` / `/OPT:REF` dead-code elimination for `.ran` executables) and `ScalarizerPass` (without linking `LLVMPasses`/`PassBuilder`).
   - Lowers SSA LLVM IR directly into 4-byte RBC64 instructions:
     - Direct register allocation up to 234 SSA slots, automatic linear-stack spilling for larger functions.
+    - Automatic 32-bit wide branches (`JmpWide`/`BrTrueWide`/`BrFalseWide`/`ExPushHandlerWide`) for functions exceeding 65,535 instructions, >65k function calls via `CallIndirect`, >65k constants via inline immediate synthesis, local forwarding thunks for address-taken `libc.ldl` imports, exact 3/5/6/7-byte bitfield loads/stores, full pair-aggregate (`{a,b}`) SSA lowering, and stack-allocated `byval` aggregate call copies.
     - Variadic ABI (`va_start`, `va_arg`, `va_copy`, `va_end`, variadic calls across `.ran` ↔ `.ldl`).
     - PIC `.ldl` shared linear memory (`__memory_base`, `.data` pointer relocations, PIC stack init, `@llvm.global_ctors`, `GlobalAlias` export trampolines).
     - Per-thread `thread_local` (`.tdata` template in `__rbc.abi` v3 + `llvm.threadlocal.address`).
@@ -30,9 +31,11 @@ Fork maintained on branch **`runner-subos`** to compile C and C++20/23 directly 
     - Native structured C++ exceptions (`invoke`, `landingpad`, `resume`, `eh.typeid.for`, `__rbc_ex_throw` → RBC `ExPushHandler`/`ExPopHandler`/`ExThrow`/`ExCatch`).
   - Serializes `.ran` / `.ldl` binaries directly with `wyhash64` `contentHash` and `__rbc.abi` v2/v3.
 
-### 4. Native C++23 Runtime (`libc++` + `libc++abi`)
+### 4. Native C++23 Runtime (`libc++` + `libc++abi`) & Self-Hosting (`llvm-ar.ran`, `rbc-ld.ran`, `clang.ran`)
 - `libcxxabi/src/rbc_unwind.cpp`: native `_Unwind_RaiseException`, `_Unwind_Resume`, `_Unwind_DeleteException`, and `__rbc_eh_match` over RBC exception opcodes (replaces `Unwind-wasm.c` and DWARF `cxa_personality.cpp`).
 - `libcxx/include/__config`, `libcxx/src/random.cpp`: enables `getentropy` for `std::random_device` on `__RUNNER_SUBOS__`.
+- `llvm/include/llvm/ADT/bit.h`, `llvm/lib/Support/Unix/Path.inc`, `llvm/lib/Support/Unix/Program.inc`, `clang/lib/Driver/ToolChains/Runner.cpp`:
+  - Native `__RUNNER_SUBOS__` support for endianness, `getMainExecutable`, `is_local_impl`, child process execution via `Process.execCaptureMem` (with stdout redirection), and auto-discovery of `rbc-ld.ran` and sysroot paths when running `build/bin/clang.ran`.
 
 ## Build Steps (Windows / Ninja + clang-cl)
 
@@ -78,4 +81,35 @@ python RunnerECO\tools\build_libcxx.py
 
 # Execute
 .\build\bin\runner.exe app.ran
+```
+
+## Cross-Compile LLVM & Clang to Native Runner SubOS (`.ran`)
+
+Uses an isolated build tree (`build\llvm_rbc`) so the host `.exe` tools in `build\llvm\bin\` remain untouched:
+
+```powershell
+cmake -G Ninja `
+  -S RunnerECO\third_party\llvm\llvm-project\llvm `
+  -B build\llvm_rbc `
+  -DCMAKE_TOOLCHAIN_FILE=C:/source/repos/RunnerECO/RunnerECO/tools/cmake/rbc64-runner-toolchain.cmake `
+  -DCMAKE_MAKE_PROGRAM=C:/source/repos/RunnerECO/ninja.exe `
+  -DCMAKE_BUILD_TYPE=MinSizeRel `
+  -DLLVM_TARGETS_TO_BUILD="" `
+  -DLLVM_ENABLE_PROJECTS=clang `
+  -DCLANG_ENABLE_CIR=OFF `
+  -DLLVM_TABLEGEN=C:/source/repos/RunnerECO/build/llvm/bin/llvm-tblgen.exe `
+  -DCLANG_TABLEGEN=C:/source/repos/RunnerECO/build/llvm/bin/clang-tblgen.exe `
+  -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF `
+  -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF `
+  -DLLVM_BUILD_UTILS=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF `
+  -DCLANG_INCLUDE_TESTS=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF `
+  -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF `
+  -DLLVM_ENABLE_LIBEDIT=OFF -DLLVM_ENABLE_CURL=OFF `
+  -DLLVM_ENABLE_HTTPLIB=OFF -DLLVM_ENABLE_BACKTRACES=OFF
+
+.\ninja.exe -C build\llvm_rbc llvm-ar rbc-ld clang
+Copy-Item -Force build\llvm_rbc\bin\llvm-ar build\bin\llvm-ar.ran
+Copy-Item -Force build\llvm_rbc\bin\rbc-ld  build\bin\rbc-ld.ran
+Copy-Item -Force build\llvm_rbc\bin\clang   build\bin\clang.ran
+Copy-Item -Recurse -Force build\llvm\lib\clang\24\include build\lib\clang\24\include
 ```
