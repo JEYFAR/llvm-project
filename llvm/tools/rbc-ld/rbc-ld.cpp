@@ -204,6 +204,8 @@ enum RbcOp : uint8_t {
   OP_ICmpEqImm         = 0xF7,
   OP_ICmpNeImm         = 0xF8,
   OP_AndImm8           = 0xF9,
+  OP_PushArg2          = 0xFA,
+  OP_PushArg3          = 0xFB,
 };
 
 struct RbcInst {
@@ -341,6 +343,8 @@ struct RbcBuilder {
   std::string strtab;
   StringMap<uint32_t> strCache;
   DenseMap<int64_t, uint32_t> intConstCache;
+  // Safe ICF: wyhash64(code bytes) -> list of (firstInstruction, instructionCount)
+  DenseMap<uint64_t, SmallVector<std::pair<uint32_t, uint32_t>, 2>> icfMap;
 
   RbcBuilder() { strtab.push_back('\0'); }
 
@@ -560,10 +564,19 @@ struct ModuleEmitter {
       uint8_t nParams = static_cast<uint8_t>(F->arg_size() + (F->isVarArg() ? 1 : 0));
       uint8_t retReg = nParams;
       RbcFuncDesc fd{};
-      fd.nameStrOffset = B.Intern(("__rbc_imp_" + F->getName()).str());
+      fd.nameStrOffset = 0u;
       fd.firstInstruction = static_cast<uint32_t>(B.insts.size());
-      for (uint8_t p = 0; p < nParams; ++p)
-        B.insts.push_back(RbcInst::RRR(OP_PushArg, p, 0));
+      uint8_t p = 0;
+      while (p + 3 <= nParams) {
+        B.insts.push_back(RbcInst::RRR(OP_PushArg3, p, static_cast<uint8_t>(p + 1), static_cast<uint8_t>(p + 2)));
+        p += 3;
+      }
+      if (p + 2 <= nParams) {
+        B.insts.push_back(RbcInst::RRR(OP_PushArg2, p, static_cast<uint8_t>(p + 1), 0));
+        p += 2;
+      }
+      if (p < nParams)
+        B.insts.push_back(RbcInst::RRR(OP_PushArg, p, 0, 0));
       B.insts.push_back(RbcInst::RI16(OP_CallImport, retReg, impIdx));
       if (F->getReturnType()->isVoidTy())
         B.insts.push_back(RbcInst::RRR(OP_RetVoid, 0, 0));
@@ -743,6 +756,48 @@ struct ModuleEmitter {
     DenseMap<const GetElementPtrInst *, uint64_t> fusedGeps;
     // Maps (icmp eq/ne i64/ptr %x, 0) whose every user is a CondBrInst condition -> { %x, isEq }
     DenseMap<const ICmpInst *, std::pair<const Value *, bool>> fusedCmps;
+    // Zero-cost identity aliases (no-op casts, freeze, expect, redundant zext) -> root Value*
+    DenseMap<const Instruction *, const Value *> aliasOf;
+
+    auto resolveAlias = [&](const Value *V) -> const Value * {
+      for (unsigned depth = 0; depth < 64; ++depth) {
+        auto *I = dyn_cast_or_null<Instruction>(V);
+        if (!I) break;
+        auto it = aliasOf.find(I);
+        if (it == aliasOf.end()) break;
+        V = it->second;
+      }
+      return V;
+    };
+
+    auto isGuaranteedZExt = [&](const Value *V, unsigned maxBits) -> bool {
+      V = resolveAlias(V);
+      if (isa<ICmpInst>(V) || isa<FCmpInst>(V)) return maxBits >= 1;
+      if (auto *ZI = dyn_cast<ZExtInst>(V))
+        return ZI->getOperand(0)->getType()->getIntegerBitWidth() <= maxBits;
+      if (auto *TI = dyn_cast<TruncInst>(V))
+        return TI->getType()->getIntegerBitWidth() <= maxBits;
+      if (auto *LI = dyn_cast<LoadInst>(V)) {
+        if (LI->getType()->isIntegerTy()) {
+          unsigned bw = LI->getType()->getIntegerBitWidth();
+          return (bw == 8 || bw == 16 || bw == 32) && bw <= maxBits;
+        }
+        return false;
+      }
+      if (auto *BO = dyn_cast<BinaryOperator>(V)) {
+        if (!BO->getType()->isIntegerTy()) return false;
+        unsigned bw = BO->getType()->getIntegerBitWidth();
+        if (BO->getOpcode() == Instruction::And) {
+          uint64_t lim = (maxBits >= 64) ? ~0ULL : ((1ULL << maxBits) - 1ULL);
+          if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(0)); CI && CI->getBitWidth() <= 64 && CI->getZExtValue() <= lim) return true;
+          if (auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1)); CI && CI->getBitWidth() <= 64 && CI->getZExtValue() <= lim) return true;
+          return false;
+        }
+        if (bw < 64 && bw <= maxBits && BO->getOpcode() != Instruction::Or)
+          return true;
+      }
+      return false;
+    };
 
     auto canFuseMemOff = [](uint64_t sz, uint64_t off) -> bool {
       if (sz == 8 && off <= 2040 && (off & 7) == 0) return true;
@@ -755,8 +810,56 @@ struct ModuleEmitter {
       return false;
     };
 
+    // Pre-pass 1: collect zero-cost identity aliases (eliminates redundant Mov / ZExt / SSA slots)
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
+        if (I.getType()->isVoidTy() || IsPairAggregateType(I.getType())) continue;
+        const Value *candSrc = nullptr;
+        if (auto *CI = dyn_cast<CastInst>(&I)) {
+          const Value *src = CI->getOperand(0);
+          if (IsPairAggregateType(src->getType())) continue;
+          switch (CI->getOpcode()) {
+          case Instruction::PtrToInt:
+          case Instruction::PtrToAddr:
+            if (CI->getType()->isIntegerTy(64)) candSrc = src;
+            break;
+          case Instruction::IntToPtr:
+            if (src->getType()->isIntegerTy(64)) candSrc = src;
+            break;
+          case Instruction::AddrSpaceCast:
+            candSrc = src;
+            break;
+          case Instruction::BitCast:
+            if ((CI->getType()->isIntegerTy(64) || CI->getType()->isDoubleTy()) &&
+                (src->getType()->isIntegerTy(64) || src->getType()->isDoubleTy()))
+              candSrc = src;
+            break;
+          case Instruction::ZExt: {
+            unsigned srcBw = src->getType()->getIntegerBitWidth();
+            if (isGuaranteedZExt(src, srcBw)) candSrc = src;
+            break;
+          }
+          default: break;
+          }
+        } else if (auto *FI = dyn_cast<FreezeInst>(&I)) {
+          if (!IsPairAggregateType(FI->getOperand(0)->getType()))
+            candSrc = FI->getOperand(0);
+        } else if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+          if (II->getIntrinsicID() == Intrinsic::expect ||
+              II->getIntrinsicID() == Intrinsic::expect_with_probability)
+            candSrc = II->getArgOperand(0);
+        }
+        if (candSrc) {
+          const Value *root = resolveAlias(candSrc);
+          if (root != &I && (isa<Argument>(root) || isa<Instruction>(root)))
+            aliasOf[&I] = root;
+        }
+      }
+    }
+
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        if (aliasOf.count(&I)) continue;
         if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
           if (GEP->use_empty()) continue;
           APInt apOff(64, 0);
@@ -827,7 +930,7 @@ struct ModuleEmitter {
       bbIdx[&BB] = b;
       bbStart.push_back(curPos++); // PHIs defined at bbStart[b]
       for (Instruction &I : BB) {
-        if (isa<PHINode>(&I)) continue;
+        if (isa<PHINode>(&I) || aliasOf.count(&I)) continue;
         instPos[&I] = curPos++;
       }
       bbEnd.push_back(curPos++); // Edge PHI moves occur at bbEnd[b]
@@ -875,6 +978,7 @@ struct ModuleEmitter {
           if (!AI->isStaticAlloca()) hasDynamicAlloca = true;
         if (isa<LandingPadInst>(&I)) hasLandingPad = true;
         if (I.getType()->isVoidTy()) continue;
+        if (aliasOf.count(&I)) continue;
         if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP)) continue;
         if (auto *IC = dyn_cast<ICmpInst>(&I); IC && fusedCmps.count(IC)) continue;
         uint32_t dPos = isa<PHINode>(&I) ? bbStart[b] : instPos[&I];
@@ -905,6 +1009,7 @@ struct ModuleEmitter {
       }
 
       auto emitValueSlots = [&](const Value *V, auto &&fn) {
+        V = resolveAlias(V);
         auto it = slotLo.find(V);
         if (it != slotLo.end()) fn(it->second);
         auto itH = slotHi.find(V);
@@ -956,7 +1061,7 @@ struct ModuleEmitter {
             if (itH != slotHi.end()) { phiDefs[b].set(itH->second); defSet[b].set(itH->second); }
           }
           for (Instruction &I : *BB) {
-            if (isa<PHINode>(&I)) continue;
+            if (isa<PHINode>(&I) || aliasOf.count(&I)) continue;
             if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP)) continue;
             if (auto *IC = dyn_cast<ICmpInst>(&I); IC && fusedCmps.count(IC)) continue;
             uint32_t pos = instPos[&I];
@@ -1014,7 +1119,7 @@ struct ModuleEmitter {
         for (uint32_t b = 0; b < numBBs; ++b) {
           BasicBlock *BB = bbList[b];
           for (Instruction &I : *BB) {
-            if (isa<PHINode>(&I)) continue;
+            if (isa<PHINode>(&I) || aliasOf.count(&I)) continue;
             if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP)) continue;
             if (auto *IC = dyn_cast<ICmpInst>(&I); IC && fusedCmps.count(IC)) continue;
             uint32_t pos = instPos[&I];
@@ -1054,21 +1159,27 @@ struct ModuleEmitter {
         }
       }
 
-      // Collect register coalescing hints for PHINodes
-      SmallVector<uint32_t, 64> hintOf(numSlots, UINT32_MAX);
+      // Collect register coalescing hints for PHINodes (all incoming values)
+      SmallVector<SmallVector<uint32_t, 4>, 64> hintsOf(numSlots);
       for (BasicBlock &BB : F) {
         for (PHINode &PN : BB.phis()) {
           auto itD = slotLo.find(&PN);
           if (itD == slotLo.end()) continue;
           for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
-            auto itS = slotLo.find(PN.getIncomingValue(i));
-            if (itS != slotLo.end()) { hintOf[itD->second] = itS->second; break; }
+            auto itS = slotLo.find(resolveAlias(PN.getIncomingValue(i)));
+            if (itS != slotLo.end() && itS->second != itD->second) {
+              hintsOf[itD->second].push_back(itS->second);
+              hintsOf[itS->second].push_back(itD->second);
+            }
           }
           auto itDH = slotHi.find(&PN);
           if (itDH != slotHi.end()) {
             for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
-              auto itSH = slotHi.find(PN.getIncomingValue(i));
-              if (itSH != slotHi.end()) { hintOf[itDH->second] = itSH->second; break; }
+              auto itSH = slotHi.find(resolveAlias(PN.getIncomingValue(i)));
+              if (itSH != slotHi.end() && itSH->second != itDH->second) {
+                hintsOf[itDH->second].push_back(itSH->second);
+                hintsOf[itSH->second].push_back(itDH->second);
+              }
             }
           }
         }
@@ -1145,12 +1256,15 @@ struct ModuleEmitter {
           continue;
         }
 
-        // Try coalescing hint first, otherwise lowest free register in [0, kMaxSsaRegs)
+        // Try coalescing hints first, otherwise lowest free register in [0, kMaxSsaRegs)
         int chosen = -1;
-        uint32_t h = hintOf[iv.slot];
-        if (h != UINT32_MAX && slotAssigned[h] && !slotLoc[h].spilled && !regInUse[slotLoc[h].reg]) {
-          chosen = slotLoc[h].reg;
-        } else {
+        for (uint32_t h : hintsOf[iv.slot]) {
+          if (slotAssigned[h] && !slotLoc[h].spilled && !regInUse[slotLoc[h].reg]) {
+            chosen = slotLoc[h].reg;
+            break;
+          }
+        }
+        if (chosen < 0) {
           for (uint8_t r = 0; r < kMaxSsaRegs; ++r) {
             if (!regInUse[r]) { chosen = r; break; }
           }
@@ -1356,6 +1470,7 @@ struct ModuleEmitter {
     };
 
     auto materialize = [&](const Value *V, uint8_t tmp) -> uint8_t {
+      V = resolveAlias(V);
       auto it = vloc.find(V);
       if (it != vloc.end()) return loadLoc(it->second, tmp);
       if (auto *C = dyn_cast<Constant>(V)) {
@@ -1367,6 +1482,7 @@ struct ModuleEmitter {
     };
 
     auto materializeHi = [&](const Value *V, uint8_t tmp) -> uint8_t {
+      V = resolveAlias(V);
       auto it = vlocHi.find(V);
       if (it != vlocHi.end()) return loadLoc(it->second, tmp);
       if (auto *C = dyn_cast<Constant>(V)) {
@@ -1422,7 +1538,7 @@ struct ModuleEmitter {
       SmallVector<std::pair<VLoc, const Value *>, 8> constMovesHi;
       for (const PHINode &PN : To->phis()) {
         VLoc dst = vloc[&PN];
-        const Value *V = PN.getIncomingValueForBlock(From);
+        const Value *V = resolveAlias(PN.getIncomingValueForBlock(From));
         auto it = vloc.find(V);
         if (it != vloc.end()) {
           if (it->second != dst) moves.push_back({dst, it->second});
@@ -1486,17 +1602,23 @@ struct ModuleEmitter {
       }
     };
 
-    auto maskForBits = [&](uint8_t dst, unsigned bits) {
-      if (bits >= 64) return;
-      if (bits == 32) {
-        emit(RbcInst::RRR(OP_ZExt32To64, dst, dst));
+    auto maskFrom = [&](uint8_t dst, uint8_t src, unsigned bits) {
+      if (bits >= 64) {
+        if (dst != src) emit(RbcInst::RRR(OP_Mov, dst, src));
+      } else if (bits == 32) {
+        emit(RbcInst::RRR(OP_ZExt32To64, dst, src));
       } else if (bits <= 8) {
-        emit(RbcInst::RRR(OP_AndImm8, dst, dst, static_cast<uint8_t>((1u << bits) - 1u)));
+        emit(RbcInst::RRR(OP_AndImm8, dst, src, static_cast<uint8_t>((1u << bits) - 1u)));
       } else {
         uint64_t mask = (1ULL << bits) - 1ULL;
         emitLoadImm(sc5, static_cast<int64_t>(mask));
-        emit(RbcInst::RRR(OP_And, dst, dst, sc5));
+        emit(RbcInst::RRR(OP_And, dst, src, sc5));
       }
+    };
+
+    auto maskForBits = [&](uint8_t dst, unsigned bits) {
+      if (bits >= 64) return;
+      maskFrom(dst, dst, bits);
     };
 
     auto sextForBits = [&](uint8_t dst, uint8_t src, unsigned bits) {
@@ -1627,7 +1749,7 @@ struct ModuleEmitter {
       const BasicBlock *nextBB = (bi + 1u < numBBs) ? bbList[bi + 1u] : nullptr;
       bbPc[&BB] = static_cast<uint32_t>(code.size());
       for (Instruction &I : BB) {
-        if (isa<PHINode>(&I)) continue;
+        if (isa<PHINode>(&I) || aliasOf.count(&I)) continue;
 
         if (auto *AI = dyn_cast<AllocaInst>(&I)) {
           uint8_t dst = dstRegOf(AI, sc0);
@@ -1815,9 +1937,9 @@ struct ModuleEmitter {
             else if (tryConstI8(IC->getOperand(0), imm8)) varOp = IC->getOperand(1);
             if (varOp) {
               uint8_t lhs = materialize(varOp, sc0);
-              if (bw < 64) {
-                if (lhs != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, lhs)); lhs = sc3; }
-                maskForBits(lhs, bw);
+              if (bw < 64 && !isGuaranteedZExt(varOp, bw)) {
+                maskFrom(sc3, lhs, bw);
+                lhs = sc3;
               }
               emit(RbcInst::RRR(pred == CmpInst::ICMP_EQ ? OP_ICmpEqImm : OP_ICmpNeImm,
                                 dst, lhs, static_cast<uint8_t>(imm8)));
@@ -1840,13 +1962,13 @@ struct ModuleEmitter {
               sextForBits(sc4, rhs, bw); rhs = sc4;
             }
           } else if (bw < 64) {
-            if (!isa<ConstantInt>(IC->getOperand(0))) {
-              if (lhs != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, lhs)); lhs = sc3; }
-              maskForBits(lhs, bw);
+            if (!isa<ConstantInt>(IC->getOperand(0)) && !isGuaranteedZExt(IC->getOperand(0), bw)) {
+              maskFrom(sc3, lhs, bw);
+              lhs = sc3;
             }
-            if (!isa<ConstantInt>(IC->getOperand(1))) {
-              if (rhs != sc4) { emit(RbcInst::RRR(OP_Mov, sc4, rhs)); rhs = sc4; }
-              maskForBits(rhs, bw);
+            if (!isa<ConstantInt>(IC->getOperand(1)) && !isGuaranteedZExt(IC->getOperand(1), bw)) {
+              maskFrom(sc4, rhs, bw);
+              rhs = sc4;
             }
           }
           switch (IC->getPredicate()) {
@@ -1945,13 +2067,17 @@ struct ModuleEmitter {
           uint8_t src = materialize(CI->getOperand(0), sc0);
           switch (CI->getOpcode()) {
           case Instruction::Trunc:
-            if (dst != src) emit(RbcInst::RRR(OP_Mov, dst, src));
-            maskForBits(dst, CI->getType()->getIntegerBitWidth());
+            maskFrom(dst, src, CI->getType()->getIntegerBitWidth());
             break;
-          case Instruction::ZExt:
-            if (dst != src) emit(RbcInst::RRR(OP_Mov, dst, src));
-            maskForBits(dst, CI->getOperand(0)->getType()->getIntegerBitWidth());
+          case Instruction::ZExt: {
+            unsigned srcBw = CI->getOperand(0)->getType()->getIntegerBitWidth();
+            if (isGuaranteedZExt(CI->getOperand(0), srcBw)) {
+              if (dst != src) emit(RbcInst::RRR(OP_Mov, dst, src));
+            } else {
+              maskFrom(dst, src, srcBw);
+            }
             break;
+          }
           case Instruction::SExt:
             sextForBits(dst, src, CI->getOperand(0)->getType()->getIntegerBitWidth());
             maskForBits(dst, CI->getType()->getIntegerBitWidth());
@@ -2951,26 +3077,49 @@ struct ModuleEmitter {
             }
           }
 
+          // Pack consecutive argument pushes into PushArg3 / PushArg2 / PushArg
+          SmallVector<uint8_t, 4> pendingPush;
+          uint8_t nextTmp = 0;
+          auto flushPush = [&]() {
+            size_t i = 0;
+            while (i + 3 <= pendingPush.size()) {
+              emit(RbcInst::RRR(OP_PushArg3, pendingPush[i], pendingPush[i + 1], pendingPush[i + 2]));
+              i += 3;
+            }
+            if (i + 2 <= pendingPush.size()) {
+              emit(RbcInst::RRR(OP_PushArg2, pendingPush[i], pendingPush[i + 1], 0));
+              i += 2;
+            }
+            if (i < pendingPush.size())
+              emit(RbcInst::RRR(OP_PushArg, pendingPush[i], 0, 0));
+            pendingPush.clear();
+            nextTmp = 0;
+          };
           for (unsigned a = 0; a < nFixed; ++a) {
             if (byvalSlots[a].second > 0) {
+              flushPush();
               uint8_t srcPtr = materialize(CB->getArgOperand(a), sc0);
               uint64_t slotOff = byvalSlots[a].first;
               uint8_t dstPtr = sc3;
               if (slotOff > 0) {
-                emitLoadImm(sc1, static_cast<int64_t>(slotOff));
-                emit(RbcInst::RRR(OP_AddI64, sc1, sc3, sc1));
+                emitAddImm(sc1, sc3, static_cast<int64_t>(slotOff), sc1);
                 dstPtr = sc1;
               }
               emitLoadImm(sc2, static_cast<int64_t>(byvalSlots[a].second));
               emit(RbcInst::RRR(OP_MemCopy, dstPtr, srcPtr, sc2));
               emit(RbcInst::RRR(OP_PushArg, dstPtr, 0));
             } else {
-              uint8_t ar = materialize(CB->getArgOperand(a), sc0);
-              emit(RbcInst::RRR(OP_PushArg, ar, 0));
+              uint8_t tmp = (nextTmp == 0) ? sc0 : (nextTmp == 1) ? sc1 : sc2;
+              uint8_t ar = materialize(CB->getArgOperand(a), tmp);
+              if (ar == tmp) ++nextTmp;
+              pendingPush.push_back(ar);
+              if (pendingPush.size() == 3) flushPush();
             }
           }
-          if (isVarArgCall)
-            emit(RbcInst::RRR(OP_PushArg, sc3, 0)); // trailing va_ptr param
+          if (isVarArgCall) {
+            pendingPush.push_back(sc3); // trailing va_ptr param
+          }
+          flushPush();
 
           uint32_t pushHandlerPc = 0;
           if (Inv)
@@ -3036,14 +3185,12 @@ struct ModuleEmitter {
             if (!LP->isCatch(ci)) continue;
             Constant *Clause = LP->getClause(ci);
             EnsureEhMatchCallee();
-            emit(RbcInst::RRR(OP_PushArg, sc6, 0)); // unwind_exc
             if (isa<ConstantPointerNull>(Clause)) {
               emitLoadImm(sc0, 0);
-              emit(RbcInst::RRR(OP_PushArg, sc0, 0));
             } else {
               materializeConst(Clause, sc0);
-              emit(RbcInst::RRR(OP_PushArg, sc0, 0));
             }
+            emit(RbcInst::RRR(OP_PushArg2, sc6, sc0, 0)); // unwind_exc, clause
             if (EhMatchFuncIdx != kNoEntryIndex)
               emitCallByIdx(sc1, EhMatchFuncIdx);
             else
@@ -3131,8 +3278,13 @@ struct ModuleEmitter {
         if (auto *SW = dyn_cast<SwitchInst>(&I)) {
           uint8_t cond = materialize(SW->getCondition(), sc3);
           unsigned bw = SW->getCondition()->getType()->getIntegerBitWidth();
-          if (cond != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, cond)); cond = sc3; }
-          maskForBits(cond, bw);
+          if (bw < 64 && !isGuaranteedZExt(SW->getCondition(), bw)) {
+            maskFrom(sc3, cond, bw);
+            cond = sc3;
+          } else if (cond != sc3) {
+            emit(RbcInst::RRR(OP_Mov, sc3, cond));
+            cond = sc3;
+          }
           for (auto &Case : SW->cases()) {
             uint64_t cv = Case.getCaseValue()->getZExtValue();
             if (cv <= 127ULL) {
@@ -3193,12 +3345,31 @@ struct ModuleEmitter {
       patchBr(p.pc, tgt);
     }
 
+    // Safe ICF: deduplicate identical lowered function bodies (each function keeps its own RbcFuncDesc / pointer identity)
+    uint64_t codeHash = ComputeWyhash64(reinterpret_cast<const uint8_t *>(code.data()),
+                                        code.size() * sizeof(RbcInst));
+    uint32_t reusedFirst = UINT32_MAX;
+    auto itIcf = B.icfMap.find(codeHash);
+    if (itIcf != B.icfMap.end()) {
+      for (auto [fOff, fCnt] : itIcf->second) {
+        if (fCnt == code.size() &&
+            std::memcmp(B.insts.data() + fOff, code.data(), code.size() * sizeof(RbcInst)) == 0) {
+          reusedFirst = fOff;
+          break;
+        }
+      }
+    }
     RbcFuncDesc &fd = B.funcs[outIdx];
-    fd.firstInstruction = static_cast<uint32_t>(B.insts.size());
+    if (reusedFirst != UINT32_MAX) {
+      fd.firstInstruction = reusedFirst;
+    } else {
+      fd.firstInstruction = static_cast<uint32_t>(B.insts.size());
+      B.insts.insert(B.insts.end(), code.begin(), code.end());
+      B.icfMap[codeHash].push_back({fd.firstInstruction, static_cast<uint32_t>(code.size())});
+    }
     fd.instructionCount = static_cast<uint32_t>(code.size());
     fd.paramCount = paramCount;
     fd.registerCount = std::max<uint8_t>(1, totalRegs);
-    B.insts.insert(B.insts.end(), code.begin(), code.end());
     return true;
   }
 
@@ -3269,8 +3440,8 @@ struct ModuleEmitter {
         if (F.hasFnAttribute("rbc-export-name"))
           expName = F.getFnAttribute("rbc-export-name").getValueAsString();
         RbcFuncDesc fd{};
-        fd.nameStrOffset = B.Intern(expName);
         fd.isPublicExport = (!F.hasLocalLinkage()) ? 1 : 0;
+        fd.nameStrOffset = fd.isPublicExport ? B.Intern(expName) : 0u;
         B.funcs.push_back(fd);
         if (!B.isLdl) {
           if (!EntryName.empty() && F.getName() == EntryName) B.entryFunc = idx;
