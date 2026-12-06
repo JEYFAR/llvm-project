@@ -5,11 +5,13 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -198,6 +200,10 @@ enum RbcOp : uint8_t {
   OP_Call32            = 0xF3,
   OP_MemLoad64Slot     = 0xF4,
   OP_MemStore64Slot    = 0xF5,
+  OP_AddI64Imm         = 0xF6,
+  OP_ICmpEqImm         = 0xF7,
+  OP_ICmpNeImm         = 0xF8,
+  OP_AndImm8           = 0xF9,
 };
 
 struct RbcInst {
@@ -719,64 +725,481 @@ struct ModuleEmitter {
   }
 
   bool LowerFunction(Function &F, uint32_t outIdx, bool useWideBranches = false) {
-    // shortcut: functions with <= 236 SSA slots use direct RBC registers; larger functions
-    // spill SSA slots into the linear stack frame (upgrade to linear-scan if hot giant funcs need it).
     std::vector<RbcInst> code;
 
     struct VLoc {
       bool spilled = false;
       uint8_t reg = 0;
       uint64_t off = 0;
+      bool operator==(const VLoc &o) const {
+        return spilled == o.spilled && (spilled ? off == o.off : reg == o.reg);
+      }
+      bool operator!=(const VLoc &o) const { return !(*this == o); }
     };
 
     DenseMap<const Value *, VLoc> vloc;
     DenseMap<const Value *, VLoc> vlocHi; // 2nd slot for 2-element aggregates (cmpxchg, overflow, pair structs)
     DenseMap<const AllocaInst *, uint64_t> allocaOff;
     DenseMap<const GetElementPtrInst *, uint64_t> fusedGeps;
+    // Maps (icmp eq/ne i64/ptr %x, 0) whose every user is a CondBrInst condition -> { %x, isEq }
+    DenseMap<const ICmpInst *, std::pair<const Value *, bool>> fusedCmps;
 
     auto canFuseMemOff = [](uint64_t sz, uint64_t off) -> bool {
       if (sz == 8 && off <= 2040 && (off & 7) == 0) return true;
       return (sz == 1 || sz == 2 || sz == 4 || sz == 8) && off <= 255;
     };
 
+    auto isZeroConst = [](const Value *V) -> bool {
+      if (isa<ConstantPointerNull>(V)) return true;
+      if (auto *CI = dyn_cast<ConstantInt>(V)) return CI->isZero();
+      return false;
+    };
+
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
-        auto *GEP = dyn_cast<GetElementPtrInst>(&I);
-        if (!GEP || GEP->use_empty()) continue;
-        APInt apOff(64, 0);
-        if (!GEP->accumulateConstantOffset(DL, apOff)) continue;
-        int64_t sOff = apOff.getSExtValue();
-        if (sOff < 0 || sOff > 2040) continue;
-        uint64_t uOff = static_cast<uint64_t>(sOff);
-        bool allFusable = true;
-        for (const Use &U : GEP->uses()) {
-          const User *Usr = U.getUser();
-          if (auto *LI = dyn_cast<LoadInst>(Usr)) {
-            if (U.getOperandNo() != LoadInst::getPointerOperandIndex() ||
-                IsPairAggregateType(LI->getType()) ||
-                !canFuseMemOff(DL.getTypeStoreSize(LI->getType()), uOff)) {
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          if (GEP->use_empty()) continue;
+          APInt apOff(64, 0);
+          if (!GEP->accumulateConstantOffset(DL, apOff)) continue;
+          int64_t sOff = apOff.getSExtValue();
+          if (sOff < 0 || sOff > 2040) continue;
+          uint64_t uOff = static_cast<uint64_t>(sOff);
+          bool allFusable = true;
+          for (const Use &U : GEP->uses()) {
+            const User *Usr = U.getUser();
+            if (auto *LI = dyn_cast<LoadInst>(Usr)) {
+              if (U.getOperandNo() != LoadInst::getPointerOperandIndex() ||
+                  IsPairAggregateType(LI->getType()) ||
+                  !canFuseMemOff(DL.getTypeStoreSize(LI->getType()), uOff)) {
+                allFusable = false;
+                break;
+              }
+            } else if (auto *SI = dyn_cast<StoreInst>(Usr)) {
+              if (U.getOperandNo() != StoreInst::getPointerOperandIndex() ||
+                  IsPairAggregateType(SI->getValueOperand()->getType()) ||
+                  !canFuseMemOff(DL.getTypeStoreSize(SI->getValueOperand()->getType()), uOff)) {
+                allFusable = false;
+                break;
+              }
+            } else {
               allFusable = false;
               break;
             }
-          } else if (auto *SI = dyn_cast<StoreInst>(Usr)) {
-            if (U.getOperandNo() != StoreInst::getPointerOperandIndex() ||
-                IsPairAggregateType(SI->getValueOperand()->getType()) ||
-                !canFuseMemOff(DL.getTypeStoreSize(SI->getValueOperand()->getType()), uOff)) {
-              allFusable = false;
-              break;
-            }
-          } else {
-            allFusable = false;
-            break;
           }
+          if (allFusable) fusedGeps[GEP] = uOff;
+          continue;
         }
-        if (allFusable) fusedGeps[GEP] = uOff;
+        if (auto *IC = dyn_cast<ICmpInst>(&I)) {
+          auto pred = IC->getPredicate();
+          if ((pred != CmpInst::ICMP_EQ && pred != CmpInst::ICMP_NE) || IC->use_empty())
+            continue;
+          Type *OpTy = IC->getOperand(0)->getType();
+          if (!OpTy->isPointerTy() && !(OpTy->isIntegerTy() && OpTy->getIntegerBitWidth() == 64))
+            continue;
+          const Value *lhsV = IC->getOperand(0);
+          const Value *rhsV = IC->getOperand(1);
+          const Value *nonZeroVal = nullptr;
+          if (isZeroConst(rhsV) && !isZeroConst(lhsV)) nonZeroVal = lhsV;
+          else if (isZeroConst(lhsV) && !isZeroConst(rhsV)) nonZeroVal = rhsV;
+          if (!nonZeroVal) continue;
+          bool allCondBr = true;
+          for (const Use &U : IC->uses()) {
+            auto *CB = dyn_cast<CondBrInst>(U.getUser());
+            if (!CB || U.getOperandNo() != 0) {
+              allCondBr = false;
+              break;
+            }
+          }
+          if (allCondBr) fusedCmps[IC] = {nonZeroVal, pred == CmpInst::ICMP_EQ};
+        }
       }
     }
 
-    uint64_t frameSize = 0;
-    size_t totalSlots = F.arg_size() + (F.isVarArg() ? 1 : 0);
+    // Number basic blocks and instructions in emission order for linear-scan register allocation
+    SmallVector<BasicBlock *, 32> bbList;
+    DenseMap<const BasicBlock *, uint32_t> bbIdx;
+    SmallVector<uint32_t, 32> bbStart, bbEnd;
+    DenseMap<const Instruction *, uint32_t> instPos;
+    uint32_t curPos = 1; // pos 0 is reserved for incoming parameters
+    for (BasicBlock &BB : F) {
+      uint32_t b = static_cast<uint32_t>(bbList.size());
+      bbList.push_back(&BB);
+      bbIdx[&BB] = b;
+      bbStart.push_back(curPos++); // PHIs defined at bbStart[b]
+      for (Instruction &I : BB) {
+        if (isa<PHINode>(&I)) continue;
+        instPos[&I] = curPos++;
+      }
+      bbEnd.push_back(curPos++); // Edge PHI moves occur at bbEnd[b]
+    }
+    const uint32_t numBBs = static_cast<uint32_t>(bbList.size());
 
+    // Assign SSA slot IDs
+    DenseMap<const Value *, uint32_t> slotLo, slotHi;
+    SmallVector<uint32_t, 64> slotDefPos;
+    SmallVector<uint8_t, 64> slotParamIdx;
+    SmallVector<const Value *, 64> slotVal;
+    SmallVector<bool, 64> slotIsHi;
+    auto addSlot = [&](const Value *V, bool isHi, uint32_t dPos, uint8_t pIdx) -> uint32_t {
+      uint32_t id = static_cast<uint32_t>(slotDefPos.size());
+      slotDefPos.push_back(dPos);
+      slotParamIdx.push_back(pIdx);
+      slotVal.push_back(V);
+      slotIsHi.push_back(isHi);
+      if (V) {
+        if (isHi) slotHi[V] = id;
+        else slotLo[V] = id;
+      }
+      return id;
+    };
+
+    const uint8_t paramCount = static_cast<uint8_t>(F.arg_size() + (F.isVarArg() ? 1 : 0));
+    SmallVector<uint32_t, 8> paramSlotIds;
+    {
+      uint8_t pIdx = 0;
+      for (Argument &Arg : F.args())
+        paramSlotIds.push_back(addSlot(&Arg, false, 0, pIdx++));
+    }
+    uint32_t vaPtrSlot = UINT32_MAX;
+    if (F.isVarArg()) {
+      vaPtrSlot = addSlot(nullptr, false, 0, static_cast<uint8_t>(paramCount - 1));
+      paramSlotIds.push_back(vaPtrSlot);
+    }
+
+    bool hasDynamicAlloca = false;
+    bool hasLandingPad = false;
+    for (uint32_t b = 0; b < numBBs; ++b) {
+      BasicBlock *BB = bbList[b];
+      for (Instruction &I : *BB) {
+        if (auto *AI = dyn_cast<AllocaInst>(&I))
+          if (!AI->isStaticAlloca()) hasDynamicAlloca = true;
+        if (isa<LandingPadInst>(&I)) hasLandingPad = true;
+        if (I.getType()->isVoidTy()) continue;
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP)) continue;
+        if (auto *IC = dyn_cast<ICmpInst>(&I); IC && fusedCmps.count(IC)) continue;
+        uint32_t dPos = isa<PHINode>(&I) ? bbStart[b] : instPos[&I];
+        addSlot(&I, false, dPos, 0xFFu);
+        if (IsPairAggregateType(I.getType()))
+          addSlot(&I, true, dPos, 0xFFu);
+      }
+    }
+
+    const uint32_t numSlots = static_cast<uint32_t>(slotDefPos.size());
+    static constexpr uint8_t kMaxSsaRegs = 244u; // r0..r243; leaves sc0..sc7 + frameReg (<= 253)
+    std::vector<VLoc> slotLoc(numSlots);
+    uint8_t maxRegPlusOne = std::max<uint8_t>(paramCount, 1);
+    uint64_t spillBytes = 0;
+
+    if (numSlots <= 16u) {
+      for (uint32_t s = 0; s < numSlots; ++s) {
+        uint8_t r = static_cast<uint8_t>(s);
+        slotLoc[s] = VLoc{false, r, 0};
+        if (r + 1 > maxRegPlusOne) maxRegPlusOne = static_cast<uint8_t>(r + 1);
+      }
+    } else {
+      // Compute live intervals [intervalStart[s], intervalEnd[s]] via backward dataflow liveness
+      SmallVector<uint32_t, 64> intervalStart(numSlots), intervalEnd(numSlots);
+      for (uint32_t s = 0; s < numSlots; ++s) {
+        intervalStart[s] = slotDefPos[s];
+        intervalEnd[s] = slotDefPos[s];
+      }
+
+      auto emitValueSlots = [&](const Value *V, auto &&fn) {
+        auto it = slotLo.find(V);
+        if (it != slotLo.end()) fn(it->second);
+        auto itH = slotHi.find(V);
+        if (itH != slotHi.end()) fn(itH->second);
+      };
+
+      auto forEachUsedSlot = [&](const Instruction &I, auto &&fn) {
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          const Value *p = LI->getPointerOperand();
+          if (auto *G = dyn_cast<GetElementPtrInst>(p); G && fusedGeps.count(G))
+            p = G->getPointerOperand();
+          emitValueSlots(p, fn);
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          const Value *p = SI->getPointerOperand();
+          if (auto *G = dyn_cast<GetElementPtrInst>(p); G && fusedGeps.count(G))
+            p = G->getPointerOperand();
+          emitValueSlots(p, fn);
+          emitValueSlots(SI->getValueOperand(), fn);
+        } else if (auto *CB = dyn_cast<CondBrInst>(&I)) {
+          const Value *c = CB->getCondition();
+          if (auto *IC = dyn_cast<ICmpInst>(c)) {
+            auto fit = fusedCmps.find(IC);
+            if (fit != fusedCmps.end()) c = fit->second.first;
+          }
+          emitValueSlots(c, fn);
+        } else {
+          for (const Use &U : I.operands())
+            emitValueSlots(U.get(), fn);
+          if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+            if (II->getIntrinsicID() == Intrinsic::vastart && vaPtrSlot != UINT32_MAX)
+              fn(vaPtrSlot);
+          }
+        }
+      };
+
+      if (static_cast<uint64_t>(numSlots) * static_cast<uint64_t>(numBBs) <= 32000000ULL) {
+        std::vector<BitVector> phiDefs(numBBs, BitVector(numSlots));
+        std::vector<BitVector> defSet(numBBs, BitVector(numSlots));
+        std::vector<BitVector> useSet(numBBs, BitVector(numSlots));
+        std::vector<BitVector> liveIn(numBBs, BitVector(numSlots));
+        std::vector<BitVector> liveOut(numBBs, BitVector(numSlots));
+
+        for (uint32_t b = 0; b < numBBs; ++b) {
+          BasicBlock *BB = bbList[b];
+          for (PHINode &PN : BB->phis()) {
+            auto it = slotLo.find(&PN);
+            if (it != slotLo.end()) { phiDefs[b].set(it->second); defSet[b].set(it->second); }
+            auto itH = slotHi.find(&PN);
+            if (itH != slotHi.end()) { phiDefs[b].set(itH->second); defSet[b].set(itH->second); }
+          }
+          for (Instruction &I : *BB) {
+            if (isa<PHINode>(&I)) continue;
+            if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP)) continue;
+            if (auto *IC = dyn_cast<ICmpInst>(&I); IC && fusedCmps.count(IC)) continue;
+            uint32_t pos = instPos[&I];
+            forEachUsedSlot(I, [&](uint32_t s) {
+              if (!defSet[b].test(s)) useSet[b].set(s);
+              if (pos > intervalEnd[s]) intervalEnd[s] = pos;
+              if (pos < intervalStart[s]) intervalStart[s] = pos;
+            });
+            auto it = slotLo.find(&I);
+            if (it != slotLo.end()) defSet[b].set(it->second);
+            auto itH = slotHi.find(&I);
+            if (itH != slotHi.end()) defSet[b].set(itH->second);
+          }
+        }
+
+        BitVector tmp(numSlots), newOut(numSlots), newIn(numSlots);
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          for (int b = static_cast<int>(numBBs) - 1; b >= 0; --b) {
+            newOut.reset();
+            BasicBlock *BB = bbList[b];
+            for (BasicBlock *Succ : successors(BB)) {
+              uint32_t sb = bbIdx[Succ];
+              tmp = liveIn[sb];
+              tmp.reset(phiDefs[sb]);
+              newOut |= tmp;
+              for (const PHINode &PN : Succ->phis()) {
+                const Value *V = PN.getIncomingValueForBlock(BB);
+                emitValueSlots(V, [&](uint32_t s) { newOut.set(s); });
+              }
+            }
+            liveOut[b] = newOut;
+            newIn = newOut;
+            newIn.reset(defSet[b]);
+            newIn |= useSet[b];
+            if (newIn != liveIn[b]) {
+              liveIn[b] = newIn;
+              changed = true;
+            }
+          }
+        }
+
+        for (uint32_t b = 0; b < numBBs; ++b) {
+          for (int s = liveIn[b].find_first(); s >= 0; s = liveIn[b].find_next(s)) {
+            if (bbStart[b] < intervalStart[s]) intervalStart[s] = bbStart[b];
+            if (bbStart[b] > intervalEnd[s]) intervalEnd[s] = bbStart[b];
+          }
+          for (int s = liveOut[b].find_first(); s >= 0; s = liveOut[b].find_next(s)) {
+            if (bbEnd[b] > intervalEnd[s]) intervalEnd[s] = bbEnd[b];
+          }
+        }
+      } else {
+        // Conservative linear fallback for gigantic generated functions
+        for (uint32_t b = 0; b < numBBs; ++b) {
+          BasicBlock *BB = bbList[b];
+          for (Instruction &I : *BB) {
+            if (isa<PHINode>(&I)) continue;
+            if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP)) continue;
+            if (auto *IC = dyn_cast<ICmpInst>(&I); IC && fusedCmps.count(IC)) continue;
+            uint32_t pos = instPos[&I];
+            forEachUsedSlot(I, [&](uint32_t s) {
+              if (pos > intervalEnd[s]) intervalEnd[s] = pos;
+              if (pos < intervalStart[s]) intervalStart[s] = pos;
+            });
+          }
+          for (BasicBlock *Succ : successors(BB)) {
+            for (const PHINode &PN : Succ->phis()) {
+              const Value *V = PN.getIncomingValueForBlock(BB);
+              emitValueSlots(V, [&](uint32_t s) {
+                if (bbEnd[b] > intervalEnd[s]) intervalEnd[s] = bbEnd[b];
+                if (bbEnd[b] < intervalStart[s]) intervalStart[s] = bbEnd[b];
+              });
+            }
+          }
+        }
+        SmallVector<std::pair<uint32_t, uint32_t>, 32> backEdges;
+        for (uint32_t b = 0; b < numBBs; ++b) {
+          for (BasicBlock *Succ : successors(bbList[b])) {
+            uint32_t sb = bbIdx[Succ];
+            if (bbStart[sb] <= bbEnd[b])
+              backEdges.push_back({bbStart[sb], bbEnd[b]});
+          }
+        }
+        bool extChanged = true;
+        while (extChanged) {
+          extChanged = false;
+          for (auto [lo, hi] : backEdges) {
+            for (uint32_t s = 0; s < numSlots; ++s) {
+              if (intervalStart[s] < hi && intervalEnd[s] >= lo) {
+                if (intervalEnd[s] < hi) { intervalEnd[s] = hi; extChanged = true; }
+              }
+            }
+          }
+        }
+      }
+
+      // Collect register coalescing hints for PHINodes
+      SmallVector<uint32_t, 64> hintOf(numSlots, UINT32_MAX);
+      for (BasicBlock &BB : F) {
+        for (PHINode &PN : BB.phis()) {
+          auto itD = slotLo.find(&PN);
+          if (itD == slotLo.end()) continue;
+          for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
+            auto itS = slotLo.find(PN.getIncomingValue(i));
+            if (itS != slotLo.end()) { hintOf[itD->second] = itS->second; break; }
+          }
+          auto itDH = slotHi.find(&PN);
+          if (itDH != slotHi.end()) {
+            for (unsigned i = 0; i < PN.getNumIncomingValues(); ++i) {
+              auto itSH = slotHi.find(PN.getIncomingValue(i));
+              if (itSH != slotHi.end()) { hintOf[itDH->second] = itSH->second; break; }
+            }
+          }
+        }
+      }
+
+      struct LiveInterval {
+        uint32_t slot;
+        uint32_t start;
+        uint32_t end;
+        uint8_t  paramIdx;
+      };
+      std::vector<LiveInterval> intervals;
+      intervals.reserve(numSlots);
+      for (uint32_t s = 0; s < numSlots; ++s)
+        intervals.push_back({s, intervalStart[s], intervalEnd[s], slotParamIdx[s]});
+
+      std::sort(intervals.begin(), intervals.end(), [](const LiveInterval &a, const LiveInterval &b) {
+        if (a.start != b.start) return a.start < b.start;
+        if (a.paramIdx != b.paramIdx) return a.paramIdx < b.paramIdx;
+        if (a.end != b.end) return a.end < b.end;
+        return a.slot < b.slot;
+      });
+
+      struct ActiveReg { uint32_t slot; uint32_t start; uint32_t end; uint8_t reg; };
+      struct ActiveSpill { uint32_t end; uint64_t off; };
+      SmallVector<ActiveReg, 64> active;
+      SmallVector<ActiveSpill, 32> activeSpills;
+      SmallVector<std::pair<uint64_t, uint32_t>, 32> freeSpillOffs; // {off, freedAtEnd}
+      bool regInUse[256] = {};
+      SmallVector<bool, 64> slotAssigned(numSlots, false);
+
+      auto allocSpillOff = [&](uint32_t neededFromStart) -> uint64_t {
+        for (size_t i = 0; i < freeSpillOffs.size(); ++i) {
+          if (freeSpillOffs[i].second < neededFromStart) {
+            uint64_t off = freeSpillOffs[i].first;
+            freeSpillOffs.erase(freeSpillOffs.begin() + i);
+            return off;
+          }
+        }
+        uint64_t off = spillBytes;
+        spillBytes += 8;
+        return off;
+      };
+
+      for (const LiveInterval &iv : intervals) {
+        // Expire finished intervals (strict '<' so dst never aliases an operand of the same inst)
+        for (size_t i = 0; i < active.size(); ) {
+          if (active[i].end < iv.start) {
+            regInUse[active[i].reg] = false;
+            active[i] = active.back();
+            active.pop_back();
+          } else {
+            ++i;
+          }
+        }
+        for (size_t i = 0; i < activeSpills.size(); ) {
+          if (activeSpills[i].end < iv.start) {
+            freeSpillOffs.push_back({activeSpills[i].off, activeSpills[i].end});
+            activeSpills[i] = activeSpills.back();
+            activeSpills.pop_back();
+          } else {
+            ++i;
+          }
+        }
+
+        // Incoming parameters start pre-pinned to r0..r[paramCount-1]
+        if (iv.paramIdx != 0xFFu) {
+          uint8_t r = iv.paramIdx;
+          slotLoc[iv.slot] = VLoc{false, r, 0};
+          slotAssigned[iv.slot] = true;
+          regInUse[r] = true;
+          if (r + 1 > maxRegPlusOne) maxRegPlusOne = static_cast<uint8_t>(r + 1);
+          active.push_back({iv.slot, iv.start, iv.end, r});
+          continue;
+        }
+
+        // Try coalescing hint first, otherwise lowest free register in [0, kMaxSsaRegs)
+        int chosen = -1;
+        uint32_t h = hintOf[iv.slot];
+        if (h != UINT32_MAX && slotAssigned[h] && !slotLoc[h].spilled && !regInUse[slotLoc[h].reg]) {
+          chosen = slotLoc[h].reg;
+        } else {
+          for (uint8_t r = 0; r < kMaxSsaRegs; ++r) {
+            if (!regInUse[r]) { chosen = r; break; }
+          }
+        }
+
+        if (chosen >= 0) {
+          uint8_t r = static_cast<uint8_t>(chosen);
+          slotLoc[iv.slot] = VLoc{false, r, 0};
+          slotAssigned[iv.slot] = true;
+          regInUse[r] = true;
+          if (r + 1 > maxRegPlusOne) maxRegPlusOne = static_cast<uint8_t>(r + 1);
+          active.push_back({iv.slot, iv.start, iv.end, r});
+        } else {
+          // Spill the interval ending farthest in the future (Poletto-Sarkar)
+          size_t bestIdx = 0;
+          for (size_t i = 1; i < active.size(); ++i)
+            if (active[i].end > active[bestIdx].end) bestIdx = i;
+          if (!active.empty() && active[bestIdx].end > iv.end) {
+            ActiveReg vic = active[bestIdx];
+            uint64_t off = allocSpillOff(vic.start);
+            slotLoc[vic.slot] = VLoc{true, 0, off};
+            activeSpills.push_back({vic.end, off});
+            slotLoc[iv.slot] = VLoc{false, vic.reg, 0};
+            slotAssigned[iv.slot] = true;
+            active[bestIdx] = {iv.slot, iv.start, iv.end, vic.reg};
+          } else {
+            uint64_t off = allocSpillOff(iv.start);
+            slotLoc[iv.slot] = VLoc{true, 0, off};
+            slotAssigned[iv.slot] = true;
+            activeSpills.push_back({iv.end, off});
+          }
+        }
+      }
+    }
+
+    // Populate vloc / vlocHi / paramSlots from allocated slotLoc
+    SmallVector<VLoc, 8> paramSlots;
+    for (uint32_t pid : paramSlotIds)
+      paramSlots.push_back(slotLoc[pid]);
+    VLoc vaPtrLoc = (vaPtrSlot != UINT32_MAX) ? slotLoc[vaPtrSlot] : VLoc{};
+    for (uint32_t s = 0; s < numSlots; ++s) {
+      if (!slotVal[s]) continue;
+      if (slotIsHi[s]) vlocHi[slotVal[s]] = slotLoc[s];
+      else vloc[slotVal[s]] = slotLoc[s];
+    }
+
+    // Place spilled SSA slots first (0..spillBytes -> hits 4-byte MemLoad64Slot/MemStore64Slot),
+    // then lay out static allocas after them.
+    uint64_t frameSize = spillBytes;
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
         if (auto *AI = dyn_cast<AllocaInst>(&I)) {
@@ -791,58 +1214,12 @@ struct ModuleEmitter {
             frameSize += elemSz * cnt;
           }
         }
-        if (!I.getType()->isVoidTy()) {
-          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP))
-            continue;
-          totalSlots += IsPairAggregateType(I.getType()) ? 2 : 1;
-        }
       }
     }
-
-    const uint8_t paramCount = static_cast<uint8_t>(F.arg_size() + (F.isVarArg() ? 1 : 0));
-    const bool useSpill = (totalSlots > 234);
-    uint8_t nextReg = 0;
-
-    auto allocSlot = [&]() -> VLoc {
-      if (!useSpill) {
-        return VLoc{false, nextReg++, 0};
-      }
-      frameSize = (frameSize + 7) & ~7ULL;
-      uint64_t off = frameSize;
-      frameSize += 8;
-      return VLoc{true, 0, off};
-    };
-
-    // Assign parameter slots
-    SmallVector<VLoc, 8> paramSlots;
-    for (Argument &Arg : F.args()) {
-      VLoc l = allocSlot();
-      vloc[&Arg] = l;
-      paramSlots.push_back(l);
-    }
-    VLoc vaPtrLoc{};
-    if (F.isVarArg()) {
-      vaPtrLoc = allocSlot();
-      paramSlots.push_back(vaPtrLoc);
-    }
-
-    // Assign instruction slots
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        if (!I.getType()->isVoidTy()) {
-          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && fusedGeps.count(GEP))
-            continue;
-          vloc[&I] = allocSlot();
-          if (IsPairAggregateType(I.getType()))
-            vlocHi[&I] = allocSlot();
-        }
-      }
-    }
-
     frameSize = (frameSize + 15) & ~15ULL;
 
-    // Reserve 8 scratch registers + optional frameReg (above params if spilling, above SSA regs if direct)
-    uint8_t baseScratch = useSpill ? std::max<uint8_t>(paramCount, 1) : nextReg;
+    // Reserve 8 scratch registers + optional frameReg above allocated SSA registers
+    uint8_t baseScratch = std::max<uint8_t>(maxRegPlusOne, std::max<uint8_t>(paramCount, 1));
     uint8_t sc0 = baseScratch + 0;
     uint8_t sc1 = baseScratch + 1;
     uint8_t sc2 = baseScratch + 2;
@@ -851,18 +1228,9 @@ struct ModuleEmitter {
     uint8_t sc5 = baseScratch + 5;
     uint8_t sc6 = baseScratch + 6;
     uint8_t sc7 = baseScratch + 7;
-    uint8_t scImm = baseScratch + 8;
-    bool hasDynamicAlloca = false;
-    bool hasLandingPad = false;
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB) {
-        if (auto *AI = dyn_cast<AllocaInst>(&I))
-          if (!AI->isStaticAlloca()) hasDynamicAlloca = true;
-        if (isa<LandingPadInst>(&I)) hasLandingPad = true;
-      }
     const bool needFrame = (frameSize > 0) || hasDynamicAlloca || hasLandingPad;
-    uint8_t frameReg = needFrame ? (baseScratch + 9) : 0;
-    uint8_t totalRegs = needFrame ? (baseScratch + 10) : (baseScratch + 9);
+    uint8_t frameReg = needFrame ? (baseScratch + 8) : 0;
+    uint8_t totalRegs = needFrame ? (baseScratch + 9) : (baseScratch + 8);
     if (totalRegs > 254) {
       errs() << "[rbc-ld] Error: register overflow in '" << F.getName() << "'\n";
       return false;
@@ -1009,25 +1377,32 @@ struct ModuleEmitter {
       return tmp;
     };
 
-    // Prologue: allocate linear stack frame & spill incoming params if needed
+    auto emitAddImm = [&](uint8_t dst, uint8_t src, int64_t imm, uint8_t tmp) {
+      if (imm == 0) {
+        if (dst != src) emit(RbcInst::RRR(OP_Mov, dst, src));
+      } else if (imm >= -128LL && imm <= 127LL) {
+        emit(RbcInst::RRR(OP_AddI64Imm, dst, src, static_cast<uint8_t>(static_cast<int8_t>(imm))));
+      } else {
+        emitLoadImm(tmp, imm);
+        emit(RbcInst::RRR(OP_AddI64, dst, src, tmp));
+      }
+    };
+
+    // Prologue: allocate linear stack frame & spill only spilled incoming params
     if (needFrame) {
       emit(RbcInst::RI16(OP_LoadGlobal, frameReg, static_cast<uint16_t>(B.spGlobalIdx)));
       if (frameSize > 0) {
-        emitLoadImm(sc0, static_cast<int64_t>(frameSize));
-        emit(RbcInst::RRR(OP_SubI64, frameReg, frameReg, sc0));
+        emitAddImm(frameReg, frameReg, -static_cast<int64_t>(frameSize), sc0);
         emit(RbcInst::RI16(OP_StoreGlobal, frameReg, static_cast<uint16_t>(B.spGlobalIdx)));
       }
-      if (useSpill) {
-        for (uint8_t p = 0; p < paramCount; ++p)
-          storeLoc(paramSlots[p], p);
-      }
+      for (uint8_t p = 0; p < paramCount; ++p)
+        if (paramSlots[p].spilled) storeLoc(paramSlots[p], p);
     }
 
     auto emitEpilogue = [&]() {
       if (needFrame) {
         if (frameSize > 0) {
-          emitLoadImm(sc0, static_cast<int64_t>(frameSize));
-          emit(RbcInst::RRR(OP_AddI64, sc1, frameReg, sc0));
+          emitAddImm(sc1, frameReg, static_cast<int64_t>(frameSize), sc0);
           emit(RbcInst::RI16(OP_StoreGlobal, sc1, static_cast<uint16_t>(B.spGlobalIdx)));
         } else {
           emit(RbcInst::RI16(OP_StoreGlobal, frameReg, static_cast<uint16_t>(B.spGlobalIdx)));
@@ -1039,115 +1414,74 @@ struct ModuleEmitter {
     struct Patch { uint32_t pc; const BasicBlock *target; };
     std::vector<Patch> patches;
 
+    // Unified hybrid (reg + spill) parallel PHI move emitter using sc0/sc4/sc5
     auto emitPhiMoves = [&](const BasicBlock *From, const BasicBlock *To) {
-      if (!useSpill) {
-        SmallVector<std::pair<uint8_t, uint8_t>, 8> regMoves;
-        SmallVector<std::pair<uint8_t, const Value *>, 8> constMoves;
-        SmallVector<std::pair<uint8_t, const Value *>, 8> constMovesHi;
-        for (const PHINode &PN : To->phis()) {
-          uint8_t dst = vloc[&PN].reg;
-          const Value *V = PN.getIncomingValueForBlock(From);
-          auto it = vloc.find(V);
-          if (it != vloc.end()) {
-            if (it->second.reg != dst) regMoves.push_back({dst, it->second.reg});
-            if (IsPairAggregateType(PN.getType())) {
-              uint8_t dHi = vlocHi[&PN].reg;
-              uint8_t sHi = vlocHi[V].reg;
-              if (sHi != dHi) regMoves.push_back({dHi, sHi});
-            }
-          } else {
-            constMoves.push_back({dst, V});
-            if (IsPairAggregateType(PN.getType()))
-              constMovesHi.push_back({vlocHi[&PN].reg, V});
+      if (To->phis().empty()) return;
+      SmallVector<std::pair<VLoc, VLoc>, 8> moves;
+      SmallVector<std::pair<VLoc, const Value *>, 8> constMoves;
+      SmallVector<std::pair<VLoc, const Value *>, 8> constMovesHi;
+      for (const PHINode &PN : To->phis()) {
+        VLoc dst = vloc[&PN];
+        const Value *V = PN.getIncomingValueForBlock(From);
+        auto it = vloc.find(V);
+        if (it != vloc.end()) {
+          if (it->second != dst) moves.push_back({dst, it->second});
+          if (IsPairAggregateType(PN.getType())) {
+            VLoc dHi = vlocHi[&PN];
+            VLoc sHi = vlocHi[V];
+            if (sHi != dHi) moves.push_back({dHi, sHi});
           }
+        } else {
+          constMoves.push_back({dst, V});
+          if (IsPairAggregateType(PN.getType()))
+            constMovesHi.push_back({vlocHi[&PN], V});
         }
-        while (!regMoves.empty()) {
-          size_t ready = regMoves.size();
-          for (size_t i = 0; i < regMoves.size(); ++i) {
-            uint8_t d = regMoves[i].first;
-            bool usedAsSrc = false;
-            for (size_t j = 0; j < regMoves.size(); ++j)
-              if (j != i && regMoves[j].second == d) { usedAsSrc = true; break; }
-            if (!usedAsSrc) { ready = i; break; }
-          }
-          if (ready < regMoves.size()) {
-            emit(RbcInst::RRR(OP_Mov, regMoves[ready].first, regMoves[ready].second));
-            regMoves.erase(regMoves.begin() + ready);
-          } else {
-            uint8_t saved = regMoves[0].first;
-            emit(RbcInst::RRR(OP_Mov, sc1, saved));
-            for (auto &m : regMoves)
-              if (m.second == saved) m.second = sc1;
-          }
+      }
+      auto copyLoc = [&](const VLoc &dst, const VLoc &src) {
+        if (dst == src) return;
+        if (!dst.spilled && !src.spilled) {
+          emit(RbcInst::RRR(OP_Mov, dst.reg, src.reg));
+        } else if (!dst.spilled && src.spilled) {
+          loadLoc(src, dst.reg);
+        } else if (dst.spilled && !src.spilled) {
+          storeLoc(dst, src.reg);
+        } else {
+          loadLoc(src, sc0);
+          storeLoc(dst, sc0);
         }
-        for (auto &cm : constMoves)
-          materialize(cm.second, cm.first);
-        for (auto &cm : constMovesHi)
-          materializeHi(cm.second, cm.first);
-      } else {
-        // Spilled PHI parallel copy via stack-slot cycle resolution using sc0/sc1
-        struct SlotMove { uint64_t dstOff; uint64_t srcOff; };
-        SmallVector<SlotMove, 8> slotMoves;
-        SmallVector<std::pair<uint64_t, const Value *>, 8> constMoves;
-        SmallVector<std::pair<uint64_t, const Value *>, 8> constMovesHi;
-        for (const PHINode &PN : To->phis()) {
-          uint64_t dstOff = vloc[&PN].off;
-          const Value *V = PN.getIncomingValueForBlock(From);
-          auto it = vloc.find(V);
-          if (it != vloc.end()) {
-            if (it->second.off != dstOff) slotMoves.push_back({dstOff, it->second.off});
-            if (IsPairAggregateType(PN.getType())) {
-              uint64_t dHi = vlocHi[&PN].off, sHi = vlocHi[V].off;
-              if (sHi != dHi) slotMoves.push_back({dHi, sHi});
-            }
-          } else {
-            constMoves.push_back({dstOff, V});
-            if (IsPairAggregateType(PN.getType()))
-              constMovesHi.push_back({vlocHi[&PN].off, V});
-          }
+      };
+      while (!moves.empty()) {
+        size_t ready = moves.size();
+        for (size_t i = 0; i < moves.size(); ++i) {
+          const VLoc &d = moves[i].first;
+          bool usedAsSrc = false;
+          for (size_t j = 0; j < moves.size(); ++j)
+            if (j != i && moves[j].second == d) { usedAsSrc = true; break; }
+          if (!usedAsSrc) { ready = i; break; }
         }
-        while (!slotMoves.empty()) {
-          size_t ready = slotMoves.size();
-          for (size_t i = 0; i < slotMoves.size(); ++i) {
-            bool usedAsSrc = false;
-            for (size_t j = 0; j < slotMoves.size(); ++j)
-              if (j != i && slotMoves[j].srcOff == slotMoves[i].dstOff) { usedAsSrc = true; break; }
-            if (!usedAsSrc) { ready = i; break; }
-          }
-          if (ready < slotMoves.size()) {
-            loadLoc(VLoc{true, 0, slotMoves[ready].srcOff}, sc0);
-            storeLoc(VLoc{true, 0, slotMoves[ready].dstOff}, sc0);
-            slotMoves.erase(slotMoves.begin() + ready);
-          } else {
-            // Break cycle by holding slotMoves[0].dstOff in sc4 across the cycle
-            uint64_t savedOff = slotMoves[0].dstOff;
-            loadLoc(VLoc{true, 0, savedOff}, sc4);
-            // Move chain ending at savedOff
-            uint64_t curDst = savedOff;
-            while (true) {
-              size_t idx = slotMoves.size();
-              for (size_t i = 0; i < slotMoves.size(); ++i)
-                if (slotMoves[i].dstOff == curDst) { idx = i; break; }
-              if (idx == slotMoves.size()) break;
-              uint64_t src = slotMoves[idx].srcOff;
-              slotMoves.erase(slotMoves.begin() + idx);
-              if (src == savedOff) {
-                storeLoc(VLoc{true, 0, curDst}, sc4);
-                break;
-              }
-              loadLoc(VLoc{true, 0, src}, sc0);
-              storeLoc(VLoc{true, 0, curDst}, sc0);
-              curDst = src;
-            }
-          }
+        if (ready < moves.size()) {
+          copyLoc(moves[ready].first, moves[ready].second);
+          moves.erase(moves.begin() + ready);
+        } else {
+          VLoc saved = moves[0].first;
+          VLoc tmpLoc{false, sc4, 0};
+          copyLoc(tmpLoc, saved);
+          for (auto &m : moves)
+            if (m.second == saved) m.second = tmpLoc;
         }
-        for (auto &cm : constMoves) {
+      }
+      for (auto &cm : constMoves) {
+        if (!cm.first.spilled) materialize(cm.second, cm.first.reg);
+        else {
           uint8_t r = materialize(cm.second, sc0);
-          storeLoc(VLoc{true, 0, cm.first}, r);
+          storeLoc(cm.first, r);
         }
-        for (auto &cm : constMovesHi) {
+      }
+      for (auto &cm : constMovesHi) {
+        if (!cm.first.spilled) materializeHi(cm.second, cm.first.reg);
+        else {
           uint8_t r = materializeHi(cm.second, sc0);
-          storeLoc(VLoc{true, 0, cm.first}, r);
+          storeLoc(cm.first, r);
         }
       }
     };
@@ -1156,6 +1490,8 @@ struct ModuleEmitter {
       if (bits >= 64) return;
       if (bits == 32) {
         emit(RbcInst::RRR(OP_ZExt32To64, dst, dst));
+      } else if (bits <= 8) {
+        emit(RbcInst::RRR(OP_AndImm8, dst, dst, static_cast<uint8_t>((1u << bits) - 1u)));
       } else {
         uint64_t mask = (1ULL << bits) - 1ULL;
         emitLoadImm(sc5, static_cast<int64_t>(mask));
@@ -1262,8 +1598,7 @@ struct ModuleEmitter {
         return;
       }
       if (off != 0) {
-        emitLoadImm(sc4, static_cast<int64_t>(off));
-        emit(RbcInst::RRR(OP_AddI64, sc4, ptr, sc4));
+        emitAddImm(sc4, ptr, static_cast<int64_t>(off), sc5);
         ptr = sc4;
       }
       emitMemLoadSized(dst, ptr, sz);
@@ -1281,14 +1616,15 @@ struct ModuleEmitter {
         return;
       }
       if (off != 0) {
-        emitLoadImm(sc4, static_cast<int64_t>(off));
-        emit(RbcInst::RRR(OP_AddI64, sc4, ptr, sc4));
+        emitAddImm(sc4, ptr, static_cast<int64_t>(off), sc5);
         ptr = sc4;
       }
       emitMemStoreSized(ptr, val, sz);
     };
 
-    for (BasicBlock &BB : F) {
+    for (uint32_t bi = 0; bi < numBBs; ++bi) {
+      BasicBlock &BB = *bbList[bi];
+      const BasicBlock *nextBB = (bi + 1u < numBBs) ? bbList[bi + 1u] : nullptr;
       bbPc[&BB] = static_cast<uint32_t>(code.size());
       for (Instruction &I : BB) {
         if (isa<PHINode>(&I)) continue;
@@ -1297,11 +1633,7 @@ struct ModuleEmitter {
           uint8_t dst = dstRegOf(AI, sc0);
           if (AI->isStaticAlloca()) {
             uint64_t off = allocaOff.lookup(AI);
-            if (off == 0) emit(RbcInst::RRR(OP_Mov, dst, frameReg));
-            else {
-              emitLoadImm(sc1, static_cast<int64_t>(off));
-              emit(RbcInst::RRR(OP_AddI64, dst, frameReg, sc1));
-            }
+            emitAddImm(dst, frameReg, static_cast<int64_t>(off), sc1);
           } else {
             uint8_t cnt = materialize(AI->getArraySize(), sc1);
             uint64_t elemSz = DL.getTypeAllocSize(AI->getAllocatedType());
@@ -1321,11 +1653,52 @@ struct ModuleEmitter {
 
         if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
           uint8_t dst = dstRegOf(BO, sc2);
-          uint8_t lhs = materialize(BO->getOperand(0), sc0);
-          uint8_t rhs = materialize(BO->getOperand(1), sc1);
           unsigned bw = BO->getType()->isIntegerTy() ? BO->getType()->getIntegerBitWidth() : 64;
           bool is32 = (bw == 32);
           bool isF32 = BO->getType()->isFloatTy();
+
+          // Compact immediate fast paths for Add / Sub / And
+          if (BO->getOpcode() == Instruction::Add) {
+            const Value *op0 = BO->getOperand(0), *op1 = BO->getOperand(1);
+            const ConstantInt *ci = dyn_cast<ConstantInt>(op1);
+            const Value *varOp = op0;
+            if (!ci) { ci = dyn_cast<ConstantInt>(op0); varOp = op1; }
+            if (ci && ci->getBitWidth() <= 64) {
+              int64_t imm = ci->getSExtValue();
+              if (imm >= -128LL && imm <= 127LL) {
+                uint8_t lhs = materialize(varOp, sc0);
+                emitAddImm(dst, lhs, imm, sc1);
+                maskForBits(dst, bw);
+                commitDst(BO, dst);
+                continue;
+              }
+            }
+          } else if (BO->getOpcode() == Instruction::Sub) {
+            if (auto *ci = dyn_cast<ConstantInt>(BO->getOperand(1)); ci && ci->getBitWidth() <= 64) {
+              int64_t imm = ci->getSExtValue();
+              if (imm >= -127LL && imm <= 128LL) {
+                uint8_t lhs = materialize(BO->getOperand(0), sc0);
+                emitAddImm(dst, lhs, -imm, sc1);
+                maskForBits(dst, bw);
+                commitDst(BO, dst);
+                continue;
+              }
+            }
+          } else if (BO->getOpcode() == Instruction::And) {
+            const Value *op0 = BO->getOperand(0), *op1 = BO->getOperand(1);
+            const ConstantInt *ci = dyn_cast<ConstantInt>(op1);
+            const Value *varOp = op0;
+            if (!ci) { ci = dyn_cast<ConstantInt>(op0); varOp = op1; }
+            if (ci && ci->getBitWidth() <= 64 && ci->getZExtValue() <= 255ULL) {
+              uint8_t lhs = materialize(varOp, sc0);
+              emit(RbcInst::RRR(OP_AndImm8, dst, lhs, static_cast<uint8_t>(ci->getZExtValue())));
+              commitDst(BO, dst);
+              continue;
+            }
+          }
+
+          uint8_t lhs = materialize(BO->getOperand(0), sc0);
+          uint8_t rhs = materialize(BO->getOperand(1), sc1);
 
           switch (BO->getOpcode()) {
           case Instruction::Add:  emit(RbcInst::RRR(OP_AddI64, dst, lhs, rhs)); maskForBits(dst, bw); break;
@@ -1419,20 +1792,62 @@ struct ModuleEmitter {
         }
 
         if (auto *IC = dyn_cast<ICmpInst>(&I)) {
+          if (fusedCmps.count(IC)) continue;
           uint8_t dst = dstRegOf(IC, sc2);
-          uint8_t lhs = materialize(IC->getOperand(0), sc0);
-          uint8_t rhs = materialize(IC->getOperand(1), sc1);
           unsigned bw = IC->getOperand(0)->getType()->isIntegerTy()
                             ? IC->getOperand(0)->getType()->getIntegerBitWidth()
                             : 64;
+          auto pred = IC->getPredicate();
+
+          // Compact immediate equality / inequality (4 bytes vs 8..24 bytes)
+          if (pred == CmpInst::ICMP_EQ || pred == CmpInst::ICMP_NE) {
+            auto tryConstI8 = [&](const Value *V, int8_t &outImm) -> bool {
+              if (isa<ConstantPointerNull>(V)) { outImm = 0; return true; }
+              if (auto *CI = dyn_cast<ConstantInt>(V); CI && CI->getBitWidth() <= 64) {
+                int64_t v = (bw < 64) ? static_cast<int64_t>(CI->getZExtValue()) : CI->getSExtValue();
+                if (v >= -128LL && v <= 127LL) { outImm = static_cast<int8_t>(v); return true; }
+              }
+              return false;
+            };
+            int8_t imm8 = 0;
+            const Value *varOp = nullptr;
+            if (tryConstI8(IC->getOperand(1), imm8)) varOp = IC->getOperand(0);
+            else if (tryConstI8(IC->getOperand(0), imm8)) varOp = IC->getOperand(1);
+            if (varOp) {
+              uint8_t lhs = materialize(varOp, sc0);
+              if (bw < 64) {
+                if (lhs != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, lhs)); lhs = sc3; }
+                maskForBits(lhs, bw);
+              }
+              emit(RbcInst::RRR(pred == CmpInst::ICMP_EQ ? OP_ICmpEqImm : OP_ICmpNeImm,
+                                dst, lhs, static_cast<uint8_t>(imm8)));
+              commitDst(IC, dst);
+              continue;
+            }
+          }
+
+          uint8_t lhs = materialize(IC->getOperand(0), sc0);
+          uint8_t rhs = materialize(IC->getOperand(1), sc1);
           if (IC->isSigned() && bw < 64) {
-            sextForBits(sc3, lhs, bw); lhs = sc3;
-            sextForBits(sc4, rhs, bw); rhs = sc4;
+            if (auto *CI = dyn_cast<ConstantInt>(IC->getOperand(0)); CI && CI->getBitWidth() <= 64) {
+              emitLoadImm(sc3, CI->getSExtValue()); lhs = sc3;
+            } else {
+              sextForBits(sc3, lhs, bw); lhs = sc3;
+            }
+            if (auto *CI = dyn_cast<ConstantInt>(IC->getOperand(1)); CI && CI->getBitWidth() <= 64) {
+              emitLoadImm(sc4, CI->getSExtValue()); rhs = sc4;
+            } else {
+              sextForBits(sc4, rhs, bw); rhs = sc4;
+            }
           } else if (bw < 64) {
-            if (lhs != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, lhs)); lhs = sc3; }
-            maskForBits(lhs, bw);
-            if (rhs != sc4) { emit(RbcInst::RRR(OP_Mov, sc4, rhs)); rhs = sc4; }
-            maskForBits(rhs, bw);
+            if (!isa<ConstantInt>(IC->getOperand(0))) {
+              if (lhs != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, lhs)); lhs = sc3; }
+              maskForBits(lhs, bw);
+            }
+            if (!isa<ConstantInt>(IC->getOperand(1))) {
+              if (rhs != sc4) { emit(RbcInst::RRR(OP_Mov, sc4, rhs)); rhs = sc4; }
+              maskForBits(rhs, bw);
+            }
           }
           switch (IC->getPredicate()) {
           case CmpInst::ICMP_EQ:  emit(RbcInst::RRR(OP_ICmpEq, dst, lhs, rhs)); break;
@@ -1644,15 +2059,12 @@ struct ModuleEmitter {
           if (fusedGeps.count(GEP)) continue;
           uint8_t dst = dstRegOf(GEP, sc3);
           uint8_t base = materialize(GEP->getPointerOperand(), sc0);
-          if (dst != base) emit(RbcInst::RRR(OP_Mov, dst, base));
           APInt constOff(64, 0);
           if (GEP->accumulateConstantOffset(DL, constOff)) {
             int64_t off = constOff.getSExtValue();
-            if (off != 0) {
-              emitLoadImm(sc1, off);
-              emit(RbcInst::RRR(OP_AddI64, dst, dst, sc1));
-            }
+            emitAddImm(dst, base, off, sc1);
           } else {
+            if (dst != base) emit(RbcInst::RRR(OP_Mov, dst, base));
             Type *CurTy = GEP->getSourceElementType();
             auto IdxIt = GEP->idx_begin();
             for (unsigned i = 0; IdxIt != GEP->idx_end(); ++IdxIt, ++i) {
@@ -1661,30 +2073,34 @@ struct ModuleEmitter {
                 uint64_t stride = DL.getTypeAllocSize(CurTy);
                 if (auto *CI = dyn_cast<ConstantInt>(IdxV)) {
                   int64_t off = CI->getSExtValue() * static_cast<int64_t>(stride);
-                  if (off != 0) { emitLoadImm(sc1, off); emit(RbcInst::RRR(OP_AddI64, dst, dst, sc1)); }
+                  if (off != 0) emitAddImm(dst, dst, off, sc1);
                 } else {
                   uint8_t ir = materialize(IdxV, sc1);
                   sextForBits(sc2, ir, IdxV->getType()->getIntegerBitWidth());
-                  emitLoadImm(sc1, static_cast<int64_t>(stride));
-                  emit(RbcInst::RRR(OP_MulI64, sc2, sc2, sc1));
+                  if (stride != 1) {
+                    emitLoadImm(sc1, static_cast<int64_t>(stride));
+                    emit(RbcInst::RRR(OP_MulI64, sc2, sc2, sc1));
+                  }
                   emit(RbcInst::RRR(OP_AddI64, dst, dst, sc2));
                 }
               } else if (auto *ST = dyn_cast<StructType>(CurTy)) {
                 unsigned fld = static_cast<unsigned>(cast<ConstantInt>(IdxV)->getZExtValue());
                 uint64_t off = DL.getStructLayout(ST)->getElementOffset(fld);
-                if (off != 0) { emitLoadImm(sc1, static_cast<int64_t>(off)); emit(RbcInst::RRR(OP_AddI64, dst, dst, sc1)); }
+                if (off != 0) emitAddImm(dst, dst, static_cast<int64_t>(off), sc1);
                 CurTy = ST->getElementType(fld);
               } else if (auto *AT = dyn_cast<ArrayType>(CurTy)) {
                 CurTy = AT->getElementType();
                 uint64_t stride = DL.getTypeAllocSize(CurTy);
                 if (auto *CI = dyn_cast<ConstantInt>(IdxV)) {
                   int64_t off = CI->getSExtValue() * static_cast<int64_t>(stride);
-                  if (off != 0) { emitLoadImm(sc1, off); emit(RbcInst::RRR(OP_AddI64, dst, dst, sc1)); }
+                  if (off != 0) emitAddImm(dst, dst, off, sc1);
                 } else {
                   uint8_t ir = materialize(IdxV, sc1);
                   sextForBits(sc2, ir, IdxV->getType()->getIntegerBitWidth());
-                  emitLoadImm(sc1, static_cast<int64_t>(stride));
-                  emit(RbcInst::RRR(OP_MulI64, sc2, sc2, sc1));
+                  if (stride != 1) {
+                    emitLoadImm(sc1, static_cast<int64_t>(stride));
+                    emit(RbcInst::RRR(OP_MulI64, sc2, sc2, sc1));
+                  }
                   emit(RbcInst::RRR(OP_AddI64, dst, dst, sc2));
                 }
               }
@@ -1762,8 +2178,7 @@ struct ModuleEmitter {
           emit(RbcInst::RRR(OP_MemLoad64, sc1, apAddr, 0)); // cur = *ap
           uint64_t sz = DL.getTypeStoreSize(VA->getType());
           emitMemLoadSized(dst, sc1, sz);
-          emitLoadImm(sc3, 8);
-          emit(RbcInst::RRR(OP_AddI64, sc1, sc1, sc3));
+          emit(RbcInst::RRR(OP_AddI64Imm, sc1, sc1, 8));
           emit(RbcInst::RRR(OP_MemStore64, apAddr, sc1, 0)); // *ap = cur + 8
           commitDst(VA, dst);
           continue;
@@ -2581,8 +2996,7 @@ struct ModuleEmitter {
 
           if (callStackBytes > 0) {
             emit(RbcInst::RI16(OP_LoadGlobal, sc0, static_cast<uint16_t>(B.spGlobalIdx)));
-            emitLoadImm(sc1, static_cast<int64_t>(callStackBytes));
-            emit(RbcInst::RRR(OP_AddI64, sc0, sc0, sc1));
+            emitAddImm(sc0, sc0, static_cast<int64_t>(callStackBytes), sc1);
             emit(RbcInst::RI16(OP_StoreGlobal, sc0, static_cast<uint16_t>(B.spGlobalIdx)));
           }
           if (!CB->getType()->isVoidTy())
@@ -2592,16 +3006,20 @@ struct ModuleEmitter {
             BasicBlock *NormBB = Inv->getNormalDest();
             BasicBlock *UnwBB  = Inv->getUnwindDest();
             emitPhiMoves(&BB, NormBB);
-            uint32_t jNorm = emitBr(OP_Jmp, 0, 0);
-            patches.push_back({jNorm, NormBB});
+            if (!UnwBB->phis().empty() || NormBB != nextBB) {
+              uint32_t jNorm = emitBr(OP_Jmp, 0, 0);
+              patches.push_back({jNorm, NormBB});
+            }
             if (UnwBB->phis().empty()) {
               patches.push_back({pushHandlerPc, UnwBB});
             } else {
               uint32_t stubPc = static_cast<uint32_t>(code.size());
               patchBr(pushHandlerPc, stubPc);
               emitPhiMoves(&BB, UnwBB);
-              uint32_t jUnw = emitBr(OP_Jmp, 0, 0);
-              patches.push_back({jUnw, UnwBB});
+              if (UnwBB != nextBB) {
+                uint32_t jUnw = emitBr(OP_Jmp, 0, 0);
+                patches.push_back({jUnw, UnwBB});
+              }
             }
           }
           continue;
@@ -2658,22 +3076,41 @@ struct ModuleEmitter {
         }
 
         if (auto *UB = dyn_cast<UncondBrInst>(&I)) {
-          emitPhiMoves(&BB, UB->getSuccessor(0));
-          uint32_t jpc = emitBr(OP_Jmp, 0, 0);
-          patches.push_back({jpc, UB->getSuccessor(0)});
+          BasicBlock *Succ = UB->getSuccessor(0);
+          emitPhiMoves(&BB, Succ);
+          if (Succ != nextBB) {
+            uint32_t jpc = emitBr(OP_Jmp, 0, 0);
+            patches.push_back({jpc, Succ});
+          }
           continue;
         }
         if (auto *CB = dyn_cast<CondBrInst>(&I)) {
-          uint8_t cond = materialize(CB->getCondition(), sc0);
+          const Value *condV = CB->getCondition();
           BasicBlock *TBB = CB->getSuccessor(0);
           BasicBlock *FBB = CB->getSuccessor(1);
+          if (auto *IC = dyn_cast<ICmpInst>(condV)) {
+            auto fit = fusedCmps.find(IC);
+            if (fit != fusedCmps.end()) {
+              condV = fit->second.first;
+              if (fit->second.second) std::swap(TBB, FBB); // ICMP_EQ: branch on ==0 -> swap T/F
+            }
+          }
+          uint8_t cond = materialize(condV, sc0);
           bool tHasPhi = !TBB->phis().empty();
           bool fHasPhi = !FBB->phis().empty();
           if (!tHasPhi && !fHasPhi) {
-            uint32_t jT = emitBr(OP_BrTrue, cond, 0);
-            patches.push_back({jT, TBB});
-            uint32_t jF = emitBr(OP_Jmp, 0, 0);
-            patches.push_back({jF, FBB});
+            if (FBB == nextBB) {
+              uint32_t jT = emitBr(OP_BrTrue, cond, 0);
+              patches.push_back({jT, TBB});
+            } else if (TBB == nextBB) {
+              uint32_t jF = emitBr(OP_BrFalse, cond, 0);
+              patches.push_back({jF, FBB});
+            } else {
+              uint32_t jT = emitBr(OP_BrTrue, cond, 0);
+              patches.push_back({jT, TBB});
+              uint32_t jF = emitBr(OP_Jmp, 0, 0);
+              patches.push_back({jF, FBB});
+            }
           } else {
             if (cond != sc2) { emit(RbcInst::RRR(OP_Mov, sc2, cond)); cond = sc2; }
             uint32_t brSkipT = emitBr(OP_BrFalse, cond, 0);
@@ -2683,8 +3120,10 @@ struct ModuleEmitter {
             uint32_t fStart = static_cast<uint32_t>(code.size());
             patchBr(brSkipT, fStart);
             emitPhiMoves(&BB, FBB);
-            uint32_t jF = emitBr(OP_Jmp, 0, 0);
-            patches.push_back({jF, FBB});
+            if (FBB != nextBB) {
+              uint32_t jF = emitBr(OP_Jmp, 0, 0);
+              patches.push_back({jF, FBB});
+            }
           }
           continue;
         }
@@ -2695,17 +3134,25 @@ struct ModuleEmitter {
           if (cond != sc3) { emit(RbcInst::RRR(OP_Mov, sc3, cond)); cond = sc3; }
           maskForBits(cond, bw);
           for (auto &Case : SW->cases()) {
-            emitLoadImm(sc1, static_cast<int64_t>(Case.getCaseValue()->getZExtValue()));
-            emit(RbcInst::RRR(OP_ICmpEq, sc2, cond, sc1));
+            uint64_t cv = Case.getCaseValue()->getZExtValue();
+            if (cv <= 127ULL) {
+              emit(RbcInst::RRR(OP_ICmpEqImm, sc2, cond, static_cast<uint8_t>(cv)));
+            } else {
+              emitLoadImm(sc1, static_cast<int64_t>(cv));
+              emit(RbcInst::RRR(OP_ICmpEq, sc2, cond, sc1));
+            }
             uint32_t skip = emitBr(OP_BrFalse, sc2, 0);
             emitPhiMoves(&BB, Case.getCaseSuccessor());
             uint32_t jC = emitBr(OP_Jmp, 0, 0);
             patches.push_back({jC, Case.getCaseSuccessor()});
             patchBr(skip, static_cast<uint32_t>(code.size()));
           }
-          emitPhiMoves(&BB, SW->getDefaultDest());
-          uint32_t jD = emitBr(OP_Jmp, 0, 0);
-          patches.push_back({jD, SW->getDefaultDest()});
+          BasicBlock *DefBB = SW->getDefaultDest();
+          emitPhiMoves(&BB, DefBB);
+          if (DefBB != nextBB) {
+            uint32_t jD = emitBr(OP_Jmp, 0, 0);
+            patches.push_back({jD, DefBB});
+          }
           continue;
         }
 
